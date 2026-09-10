@@ -1,0 +1,122 @@
+{% extends "base.html" %}{% block title %}catreview · overview{% endblock %}
+{% block body %}
+<div style="display:flex;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:18px">
+  <div>
+    <h1>Review progress</h1>
+    <p class="sub" style="margin:0">
+      catreview {{ version }} · schema {{ schema_version }} · port {{ cfg.port }}.
+      The street_dogs_mp dashboard runs on {{ dogs_port }} — separate application, separate database.
+    </p>
+  </div>
+  <span class="grow"></span>
+  <label class="field micro">queue
+    <select id="f-queue"><option value="all">all queues</option></select>
+  </label>
+  <button class="btn" id="reload">Reload queues from disk</button>
+  <button class="btn" id="export">Run export</button>
+</div>
+<p id="msg" class="sub" role="status" style="min-height:18px"></p>
+
+<section class="grid" id="alerts" hidden>
+  <div class="panel g12" style="border-left:2px solid var(--danger)">
+    <div class="sh">images that cannot be served</div>
+    <p class="note" id="alert-body"></p>
+    <div class="tblwrap"><table class="tbl" id="alert-table">
+      <thead><tr><th>queue</th><th class="num">tasks</th><th>directory</th></tr></thead>
+      <tbody></tbody></table></div>
+  </div>
+</section>
+
+<section class="grid">
+  <div class="panel g4">
+    <div class="sh">labels recorded</div>
+    <div class="hero" id="k-labelled">—</div>
+    <div style="margin:14px 0 8px" id="k-meter"></div>
+    <div class="tiny muted" id="k-meterfoot"></div>
+    <div style="height:1px;background:var(--line);margin:14px 0"></div>
+    <div class="sh">who labelled them</div>
+    <dl id="k-who" class="kv"></dl>
+    <div style="height:1px;background:var(--line);margin:14px 0"></div>
+    <div class="sh">how they were judged</div>
+    <dl id="k-how" class="kv"></dl>
+    <div class="tiny muted" style="margin-top:8px">Crop decisions by the view they were made
+      from. A grid sweep is not the same evidence as a considered single-crop judgement, so the
+      two are recorded apart.</div>
+  </div>
+
+  <div class="panel g4">
+    <div class="sh">still to judge</div>
+    <div class="stat">
+      <div class="v" id="k-remaining">—</div>
+      <div class="foot" id="k-remaining-foot"></div>
+    </div>
+    <div style="height:1px;background:var(--line);margin:14px 0"></div>
+    <div class="stat">
+      <div class="sh">sequences touched</div>
+      <div class="v sm" id="k-seq">—</div>
+      <div class="foot">Mapillary sequences with at least one human label. The
+        train/val split partitions on this key, never on image_id.</div>
+    </div>
+  </div>
+
+  <div class="panel g4">
+    <div class="sh">decision pace</div>
+    <div class="stat">
+      <div class="v" id="k-p50">—</div>
+      <div class="foot" id="k-pace-foot">median time from the crop appearing to a key being pressed</div>
+    </div>
+    <div style="margin-top:12px" id="k-spark"></div>
+    <div class="tiny muted" style="margin-top:6px" id="k-spark-cap"></div>
+  </div>
+
+  <div class="panel g7">
+    <div class="sh">class mix<span class="grow"></span></div>
+    <div id="c-mix"></div>
+  </div>
+
+  <div class="panel g5">
+    <div class="sh">throughput<span class="grow"></span></div>
+    <div id="c-trend"></div>
+    <div class="tiny muted" style="margin-top:8px" id="c-trend-cap"></div>
+  </div>
+
+  <div class="panel g7">
+    <div class="sh">queues</div>
+    <div class="tblwrap">
+      <table class="tbl" id="t-queues">
+        <thead><tr>
+          <th>queue</th><th class="num">tasks</th><th class="num">done</th>
+          <th style="width:34%">progress</th><th>open</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel g5 advisory">
+    <div class="sh">human vs automated <span class="tag">advisory</span><span class="grow"></span></div>
+    <p class="note">Counts only, over every <code>crop_label</code> decision in the project, from
+      all annotators. The automated verdict is never used to pre-fill a control — this comparison
+      is the reason the two are stored in separate tables and exported to separate files. For your
+      own decisions alone, see <a href="/annotations">my annotations</a>.
+      Showing <b id="c-agree-scope">every queue</b>.</p>
+    <div id="c-agree"></div>
+    <dl id="k-agree" class="kv" style="margin-top:12px"></dl>
+  </div>
+
+  <div class="panel g12">
+    <div class="sh">where things live</div>
+    <table class="tbl"><tbody>
+      <tr><td style="width:150px">database</td><td class="path">{{ cfg.db_path }}</td></tr>
+      <tr><td>journal</td><td class="path">{{ cfg.journal_path }}</td></tr>
+      <tr><td>queue files</td><td class="path">{{ cfg.queue_dir }}</td></tr>
+      <tr><td>asset cache</td><td class="path">{{ cfg.cache_dir }}</td></tr>
+      <tr><td>exports</td><td class="path">{{ cfg.export_dir }}</td></tr>
+    </tbody></table>
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="/static/charts.js"></script>
+<script src="/static/index.js"></script>
+{% endblock %}

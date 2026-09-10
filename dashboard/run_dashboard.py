@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""catreview — standalone cat review dashboard for street_cats_mp.
+
+    serve            run the web app
+    useradd          create an account
+    passwd           set an account's password
+    users            list accounts
+    seed-admin       seed an account from an existing password hash
+    import-queue     load <ROOT>/data/candidates/queue_*.parquet into the DB
+    export           write verified parquet + YOLO layout + crop layout
+    stats            print progress
+    recover-journal  replay the fsynced JSONL journal into the DB
+    selftest         end-to-end check against a synthetic queue
+
+Completely separate from the street_dogs_mp dashboard (own DB, own port
+8611 vs its 8050, own asset cache); nothing is imported from that repo.
+"""
+import argparse
+import json
+import os
+import sqlite3
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from catreview import SCHEMA_VERSION, __version__          # noqa: E402
+from catreview.config import DOGS_DASHBOARD_PORT, Config    # noqa: E402
+from catreview.db import LabelStore                         # noqa: E402
+from catreview.export import export_all                     # noqa: E402
+from catreview.queues import load_into                      # noqa: E402
+from catreview.accounts import Accounts, AccountError        # noqa: E402
+
+
+def _cfg(a):
+    cfg = Config(root=a.root, cache_dir=getattr(a, "cache", None),
+                 port=getattr(a, "port", None))
+    if getattr(a, "db", None):
+        cfg.db_path = os.path.abspath(a.db)
+    cfg.ensure_dirs()
+    return cfg
+
+
+def cmd_serve(a):
+    from catreview.app import create_app
+    cfg = _cfg(a)
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    if not a.no_import:
+        rep = load_into(store, cfg.queue_dir)
+        for r in rep:
+            print("queue %-22s %7d rows  <- %s" % (r["queue_name"], r["n_imported"], r["path"]))
+        if not rep:
+            print("no queue_*.parquet in %s (the app still starts; use the "
+                  "'reload queues' button once they land)" % cfg.queue_dir)
+    if cfg.port == DOGS_DASHBOARD_PORT:
+        raise SystemExit("refusing to start: port %d is the street_dogs_mp dashboard"
+                         % DOGS_DASHBOARD_PORT)
+    app = create_app(cfg, annotator=a.annotator)
+    bad = app.config["IMAGE_ROOT_REPORT"]()
+    if bad:
+        print("\nWARNING: %d task(s) have frames outside the configured image roots."
+              % sum(r["n_tasks"] for r in bad))
+        for r in bad:
+            print("  queue %-22s %6d tasks under %s" % (r["queue_name"], r["n_tasks"],
+                                                        r["prefix"]))
+            print("    e.g. %s" % r["example"])
+        print("  Their pictures will answer 403. Serve them by adding the directory:")
+        print("    CATDASH_IMAGE_ROOTS=%s %s serve ...\n"
+              % (os.pathsep.join(sorted({r["prefix"] for r in bad})), sys.argv[0]))
+    print("catreview %s  schema %s" % (__version__, SCHEMA_VERSION))
+    print("  db     %s" % cfg.db_path)
+    print("  queues %s" % cfg.queue_dir)
+    print("  cache  %s" % cfg.cache_dir)
+    print("  http://%s:%d/" % (a.host if a.host != "0.0.0.0" else "127.0.0.1", cfg.port))
+    app.run(host=a.host, port=cfg.port, threaded=True, debug=False, use_reloader=False)
+
+
+def cmd_import(a):
+    cfg = _cfg(a)
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    rep = load_into(store, cfg.queue_dir, only=a.queue)
+    print(json.dumps(rep, indent=2))
+
+
+def cmd_export(a):
+    cfg = _cfg(a)
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    rep = export_all(store, cfg, date=a.date, val_frac=a.val_frac, queue=a.queue,
+                     copy_images=a.copy_images, out_dir=a.out_dir)
+    print(json.dumps(rep, indent=2, default=str))
+
+
+def cmd_stats(a):
+    cfg = _cfg(a)
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    print(json.dumps({"stats": store.stats(a.queue), "queues": store.queues()},
+                     indent=2, default=str))
+
+
+def cmd_recover(a):
+    cfg = _cfg(a)
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    print(json.dumps(store.replay_journal(a.journal), indent=2))
+
+
+def _accounts(a):
+    return Accounts(_cfg(a).accounts_db)
+
+
+def _ask_password(prompt="password: "):
+    import getpass
+    pw = getpass.getpass(prompt)
+    if pw != getpass.getpass("again: "):
+        raise SystemExit("those did not match")
+    return pw
+
+
+def cmd_useradd(a):
+    store = _accounts(a)
+    try:
+        u = store.create_user(a.username, _ask_password(), role=a.role)
+    except AccountError as e:
+        raise SystemExit(str(e))
+    print("created %s (%s)" % (u["username"], u["role"]))
+
+
+def cmd_passwd(a):
+    store = _accounts(a)
+    u = store.by_name(a.username)
+    if not u:
+        raise SystemExit("no such account: %s" % a.username)
+    try:
+        store.set_password(u["id"], _ask_password("new password: "))
+    except AccountError as e:
+        raise SystemExit(str(e))
+    print("password changed for %s; every signed-in browser was signed out"
+          % u["username"])
+
+
+def cmd_users(a):
+    for u in _accounts(a).list_users():
+        print("%-20s %-7s %-9s last seen %s"
+              % (u["username"], u["role"], "active" if u["active"] else "disabled",
+                 u["last_seen_at"] or "never"))
+
+
+def cmd_seed_admin(a):
+    """Create an account from an existing password hash.
+
+    For giving somebody who already has an account on another dashboard the
+    same login here. The hash is copied; the password itself never exists in
+    this process, is never typed, and is never written to a shell history.
+    """
+    store = _accounts(a)
+    pw_hash = a.hash
+    if a.from_db:
+        src = sqlite3.connect("file:%s?mode=ro" % a.from_db, uri=True)
+        src.row_factory = sqlite3.Row
+        row = src.execute(
+            "SELECT username, pw_hash, role FROM users WHERE username=? ",
+            (a.from_user or a.username,)).fetchone()
+        if not row:
+            raise SystemExit("no account %r in %s" % (a.from_user or a.username, a.from_db))
+        pw_hash = row["pw_hash"]
+        src.close()
+    if not pw_hash:
+        raise SystemExit("give --hash or --from-db")
+    try:
+        u = store.create_user(a.username, pw_hash=pw_hash, role=a.role)
+    except AccountError as e:
+        raise SystemExit(str(e))
+    print("seeded %s (%s) from an existing hash; their existing password works here"
+          % (u["username"], u["role"]))
+
+
+def cmd_selftest(a):
+    from tools.selftest import run
+    raise SystemExit(0 if run(root=a.root, keep=a.keep, bind_port=a.bind_port) else 1)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="run_dashboard.py", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", default=None, help="project root (default $CATDASH_ROOT or "
+                                                "<path-to-repo>)")
+    p.add_argument("--db", default=None, help="override labels.sqlite path")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("serve")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=None)
+    s.add_argument("--cache", default=None)
+    s.add_argument("--annotator", default=os.environ.get("USER", "anon"))
+    s.add_argument("--no-import", action="store_true")
+    s.set_defaults(func=cmd_serve)
+
+    s = sub.add_parser("import-queue")
+    s.add_argument("--queue", default=None)
+    s.set_defaults(func=cmd_import)
+
+    s = sub.add_parser("export")
+    s.add_argument("--date", default=None, help="YYYYMMDD (default: today, UTC)")
+    s.add_argument("--val-frac", type=float, default=0.2)
+    s.add_argument("--queue", default=None)
+    s.add_argument("--out-dir", default=None)
+    s.add_argument("--copy-images", action="store_true",
+                   help="copy frames/crops instead of symlinking them")
+    s.set_defaults(func=cmd_export)
+
+    s = sub.add_parser("stats"); s.add_argument("--queue", default=None)
+    s.set_defaults(func=cmd_stats)
+
+    s = sub.add_parser("recover-journal"); s.add_argument("--journal", default=None)
+    s.set_defaults(func=cmd_recover)
+
+    s = sub.add_parser("useradd")
+    s.add_argument("username")
+    s.add_argument("--role", default="member", choices=("owner", "admin", "member"))
+    s.set_defaults(func=cmd_useradd)
+
+    s = sub.add_parser("passwd"); s.add_argument("username")
+    s.set_defaults(func=cmd_passwd)
+
+    s = sub.add_parser("users"); s.set_defaults(func=cmd_users)
+
+    s = sub.add_parser("seed-admin", help="create an account from an existing hash")
+    s.add_argument("username")
+    s.add_argument("--role", default="admin", choices=("owner", "admin", "member"))
+    s.add_argument("--hash", default=None, help="an encoded password hash")
+    s.add_argument("--from-db", default=None,
+                   help="read the hash out of another dashboard's accounts database")
+    s.add_argument("--from-user", default=None,
+                   help="the username in that database, if it differs")
+    s.set_defaults(func=cmd_seed_admin)
+
+    s = sub.add_parser("selftest")
+    s.add_argument("--keep", action="store_true")
+    s.add_argument("--bind-port", type=int, default=None,
+                   help="also bind a live server on this port and hit /healthz")
+    s.set_defaults(func=cmd_selftest)
+
+    a = p.parse_args(argv)
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

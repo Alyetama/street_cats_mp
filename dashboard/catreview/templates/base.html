@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}catreview{% endblock %}</title>
+<meta name="csrf-token" content="{{ csrf_token }}">
+<link rel="stylesheet" href="/static/catreview.css">
+</head><body>
+<header class="topbar">
+  <span class="brand">street_cats_mp <b>/</b> review</span>
+  <nav aria-label="Sections">
+    <a href="/">Overview</a>
+    <a href="/review">Crop review</a>
+    <a href="/grid">Grid triage</a>
+    <a href="/frames">Frame boxes</a>
+    <a href="/annotations">My annotations</a>
+  </nav>
+  <span class="who">
+  {% if require_login %}
+    {% if is_admin %}<a href="/admin">Members</a>{% endif %}
+    <a href="/account" class="pill" title="Your labels are recorded under this name">
+      <span class="dot" style="color:var(--cat)"></span>{{ user.username }}</a>
+    <form method="post" action="/logout" style="display:inline">
+      <input type="hidden" name="csrf" value="{{ csrf_token }}">
+      <button class="btn ghost" type="submit">Sign out</button>
+    </form>
+    <input id="annotator" type="hidden" data-default="{{ default_annotator }}">
+  {% else %}
+    <label class="micro" for="annotator">annotator</label>
+    <input id="annotator" autocomplete="off" spellcheck="false" placeholder="your name"
+           data-default="{{ default_annotator }}"
+           title="Labels you write are attributed to this name.">
+  {% endif %}
+  </span>
+</header>
+<main>{% block body %}{% endblock %}</main>
+<script src="/static/common.js"></script>
+{% block scripts %}{% endblock %}
+</body></html>

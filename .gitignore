@@ -1,0 +1,23 @@
+# Data, credentials and caches are never tracked. This repository holds the
+# dashboard's source only: the annotation database, the accounts database, the
+# session signing key, the image cache and the study's imagery all stay on disk.
+data/
+logs/
+models/
+dashboard/cache/
+dashboard/devdata/
+dashboard/realcheck/
+dashboard/_backup_*/
+__pycache__/
+*.pyc
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.pre*
+*.parquet
+*.key
+*.pem
+.env
+.env.*
+# a formatting bug once created directories named after a repr'd Config object
+<catreview.config.Config object at *

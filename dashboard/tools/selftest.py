@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""End-to-end selftest against a synthetic queue built to the interface contract.
+
+Exercises: queue import -> serving order -> image views (incl. an 11000x5500
+pano) -> label writes -> vocabulary enforcement -> resume -> undo -> journal
+crash-recovery -> export (verified parquet, YOLO layout, crop layout) ->
+sequence-level split integrity.
+"""
+import io
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from catreview import SCHEMA_VERSION                     # noqa: E402
+from catreview.contract import LABEL_VOCAB                # noqa: E402
+from catreview.config import DOGS_DASHBOARD_PORT, Config  # noqa: E402
+from catreview.db import SCHEMA_SQL, LabelStore           # noqa: E402
+from catreview.export import export_all, seq_split        # noqa: E402
+from catreview.queues import load_into                    # noqa: E402
+from tools.make_synthetic_queue import build              # noqa: E402
+
+# The 1.0 schema is exactly today's schema without the two crop_box columns,
+# derived from it rather than copied so the two cannot drift apart.
+SCHEMA_10_SQL = SCHEMA_SQL.replace(",\n    crop_box     TEXT", "")
+
+CHECKS = []
+
+
+def ck(name, ok, detail=""):
+    CHECKS.append((name, bool(ok), str(detail)[:200]))
+    print("%-4s %-46s %s" % ("PASS" if ok else "FAIL", name, detail))
+    return ok
+
+
+def run(root=None, keep=False, bind_port=None):
+    tmp = None
+    if root is None:
+        tmp = tempfile.mkdtemp(prefix="catdash_selftest_")
+        root = tmp
+    root = Path(root)
+    print("selftest root: %s" % root)
+
+    info = build(root)
+    ck("synthetic queue built", info["n_rows"] > 0, json.dumps(info))
+
+    cfg = Config(root=str(root))
+    cfg.ensure_dirs()
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    ck("schema version recorded", store.schema_version() == SCHEMA_VERSION,
+       store.schema_version())
+
+    rep = load_into(store, cfg.queue_dir)
+    ck("queue imported", rep and rep[0]["n_imported"] == info["n_rows"],
+       json.dumps([{k: r[k] for k in ("queue_name", "n_imported", "missing_optional")}
+                   for r in rep]))
+    ck("import is idempotent",
+       load_into(store, cfg.queue_dir)[0]["n_imported"] == info["n_rows"])
+
+    from catreview.app import create_app
+    # The business-logic checks below run without the gate; the gate has its
+    # own section at the end that exercises it end to end.
+    app = create_app(cfg, annotator="selftest", require_login=False)
+    cl = app.test_client()
+
+    r = cl.get("/healthz")
+    ck("/healthz", r.status_code == 200 and r.get_json()["ok"])
+    ck("port differs from dogs dashboard",
+       cfg.port != DOGS_DASHBOARD_PORT, "cat=%d dogs=%d" % (cfg.port, DOGS_DASHBOARD_PORT))
+    for page in ("/", "/review", "/grid", "/frames", "/annotations"):
+        ck("page %s renders" % page, cl.get(page).status_code == 200)
+
+    # ---- serving order + no pre-filled human label ----
+    j = cl.get("/api/next?task_type=crop_label&n=5&annotator=selftest").get_json()
+    ts = j["tasks"]
+    ck("next served in priority order",
+       all(ts[i]["priority"] >= ts[i + 1]["priority"] for i in range(len(ts) - 1)),
+       [round(t["priority"], 3) for t in ts])
+    ck("human label never pre-filled", all(t["human_label"] is None for t in ts))
+    ck("advisory evidence present",
+       all("siglip_cat" in t["advisory"] and "llm_verdict" in t["advisory"] for t in ts))
+    ck("every served task carries seq", all(t["seq"] for t in ts))
+
+    t0 = ts[0]
+    # ---- image views ----
+    r = cl.get(t0["urls"]["crop"]); ck("crop view", r.status_code == 200 and len(r.data) > 500)
+    r = cl.get(t0["urls"]["context"]); ck("context view", r.status_code == 200 and len(r.data) > 500)
+    r = cl.get(t0["urls"]["frame"]); ck("frame view (downscaled)", r.status_code == 200)
+
+    from PIL import Image
+    pano = next((t for t in store.next_tasks(task_type="frame_boxes", limit=50)
+                 if (t["width"] or 0) >= 11000), None)
+    ck("11000px pano task present", pano is not None,
+       "%sx%s" % (pano["width"], pano["height"]) if pano else "none")
+    if pano:
+        r = cl.get("/img/frame/%s" % pano["cand_id"])
+        with Image.open(io.BytesIO(r.data)) as im:
+            ck("pano browsed downscaled, not native",
+               max(im.size) <= cfg.pano_view_px and max(im.size) < pano["width"],
+               "served %dx%d from %dx%d" % (im.size[0], im.size[1], pano["width"], pano["height"]))
+        r2 = cl.get("/img/frame/%s?full=1" % pano["cand_id"])
+        with Image.open(io.BytesIO(r2.data)) as im2:
+            ck("native resolution on explicit demand",
+               im2.size == (pano["width"], pano["height"]), "%dx%d" % im2.size)
+
+    # ---- label writes ----
+    labs = ["cat", "dog", "other_animal", "not_animal", "unsure"]
+    written = []
+    for i, t in enumerate(ts):
+        res = cl.post("/api/label", json={"cand_id": t["cand_id"], "label": labs[i % 5],
+                                          "annotator": "selftest", "view_used": "crop",
+                                          "duration_ms": 900 + i, "task_type": "crop_label"})
+        ck("label write %s" % t["cand_id"], res.status_code == 200 and res.get_json()["ok"])
+        written.append((t["cand_id"], labs[i % 5]))
+
+    bad = cl.post("/api/label", json={"cand_id": ts[0]["cand_id"], "label": "kitten",
+                                      "annotator": "selftest"})
+    ck("vocabulary enforced", bad.status_code == 400, bad.get_json())
+
+    # ---- resume: completed items are never re-served ----
+    done = {c for c, _ in written}
+    j2 = cl.get("/api/next?task_type=crop_label&n=10&annotator=selftest").get_json()
+    ck("resume skips completed items",
+       not (done & {t["cand_id"] for t in j2["tasks"]}), len(j2["tasks"]))
+
+    # ---- undo ----
+    u = cl.post("/api/undo", json={"annotator": "selftest"})
+    ck("undo returns the task", u.status_code == 200 and u.get_json()["ok"], u.get_json().get("cand_id"))
+    cl.post("/api/label", json={"cand_id": u.get_json()["cand_id"], "label": "cat",
+                                "annotator": "selftest"})
+
+    # ---- frame_boxes ----
+    ftasks = store.next_tasks(task_type="frame_boxes", limit=10)
+    ck("frame tasks available", len(ftasks) >= 3, len(ftasks))
+    fb = ftasks[0]
+    res = cl.post("/api/label", json={
+        "cand_id": fb["cand_id"], "annotator": "selftest", "task_type": "frame_boxes",
+        "boxes": [{"x1": 100, "y1": 200, "x2": 180, "y2": 265, "label": "cat"},
+                  {"x1": 400, "y1": 210, "x2": 470, "y2": 280, "label": "dog"}]})
+    ck("frame_boxes with boxes -> label derived",
+       res.status_code == 200 and res.get_json()["saved"]["label"] == "cat",
+       res.get_json()["saved"]["label"])
+    res = cl.post("/api/label", json={"cand_id": ftasks[1]["cand_id"], "annotator": "selftest",
+                                      "task_type": "frame_boxes", "boxes": []})
+    ck("explicit 'no animals in this frame' -> not_animal",
+       res.get_json()["saved"]["label"] == "not_animal", res.get_json()["saved"]["label"])
+    res = cl.post("/api/label", json={"cand_id": ftasks[2]["cand_id"], "annotator": "selftest",
+                                      "task_type": "frame_boxes", "label": "unsure", "boxes": []})
+    ck("whole-frame unsure preserved", res.get_json()["saved"]["label"] == "unsure")
+    bad = cl.post("/api/label", json={"cand_id": ftasks[3]["cand_id"], "annotator": "selftest",
+                                      "task_type": "frame_boxes",
+                                      "boxes": [{"x1": 1, "y1": 1, "x2": 9, "y2": 9,
+                                                 "label": "not_animal"}]})
+    ck("box vocabulary enforced", bad.status_code == 400, bad.get_json())
+
+    # ---- crop adjustment (schema 1.1) ----
+    # A detector box that clips the animal used to force a choice between
+    # "unsure" and a bad training crop. The reviewer can now correct the
+    # rectangle; the correction is a human annotation and rides with the label.
+    ct = ts[1]
+    cw = cl.get("/api/crop_window/%s" % ct["cand_id"])
+    ck("crop window published", cw.status_code == 200 and cw.get_json()["window"],
+       cw.get_json().get("window"))
+    win = cw.get_json()
+    ck("crop window lies inside the frame",
+       win["window"][0] >= 0 and win["window"][1] >= 0
+       and win["window"][2] <= win["src"][0] and win["window"][3] <= win["src"][1],
+       "%s in %s" % (win["window"], win["src"]))
+    ck("crop window reports the detector box", win["det_box"] is not None, win["det_box"])
+
+    # three editing surfaces, all reporting the same source-pixel space
+    wcrop = cl.get("/api/crop_window/%s?pad=0.08" % ct["cand_id"]).get_json()
+    wfull = cl.get("/api/crop_window/%s?surface=frame" % ct["cand_id"]).get_json()
+    ck("the crop surface is tighter than the context window",
+       (wcrop["window"][2] - wcrop["window"][0]) < (win["window"][2] - win["window"][0]),
+       "%s vs %s" % (wcrop["window"], win["window"]))
+    ck("the full-frame surface is the whole image",
+       wfull["window"] == [0, 0, wfull["src"][0], wfull["src"][1]], wfull["window"])
+    ck("every surface reports the same frame, so one rectangle spans them all",
+       wcrop["src"] == win["src"] == wfull["src"], [wcrop["src"], win["src"], wfull["src"]])
+    ck("the crop surface sits inside the frame",
+       wcrop["window"][0] >= 0 and wcrop["window"][1] >= 0
+       and wcrop["window"][2] <= wcrop["src"][0] and wcrop["window"][3] <= wcrop["src"][1])
+    ck("the review payload carries the padding the crop view uses",
+       isinstance(ct.get("crop_pad_frac"), float) and 0 < ct["crop_pad_frac"] < 1,
+       ct.get("crop_pad_frac"))
+    ck("a clean picture is available for every surface",
+       cl.get("/img/context/%s?box=0&pad=0.08" % ct["cand_id"]).status_code == 200
+       and cl.get("/img/frame/%s?box=0" % ct["cand_id"]).status_code == 200)
+
+    dx1, dy1, dx2, dy2 = [int(v) for v in win["det_box"]]
+    W, H = win["src"]
+    adj_box = {"x1": max(0, dx1 - 9), "y1": max(0, dy1 - 7),
+               "x2": min(W, dx2 + 11), "y2": min(H, dy2 + 5)}
+    r = cl.post("/api/label", json={"cand_id": ct["cand_id"], "label": "cat",
+                                    "annotator": "selftest", "task_type": "crop_label",
+                                    "view_used": "context", "crop_box": adj_box})
+    ck("label carries a corrected crop", r.status_code == 200 and r.get_json()["ok"],
+       r.get_json().get("error"))
+    saved = json.loads(store.get_label(ct["cand_id"])["crop_box"])
+    ck("corrected crop stored in source pixels", saved == adj_box, saved)
+
+    bad = cl.post("/api/label", json={"cand_id": ts[2]["cand_id"], "label": "cat",
+                                      "annotator": "selftest", "task_type": "crop_label",
+                                      "crop_box": {"x1": -5, "y1": 0, "x2": 40, "y2": 40}})
+    ck("crop outside the frame rejected", bad.status_code == 400, bad.get_json())
+    bad = cl.post("/api/label", json={"cand_id": ts[2]["cand_id"], "label": "cat",
+                                      "annotator": "selftest", "task_type": "crop_label",
+                                      "crop_box": {"x1": 10, "y1": 10, "x2": 12, "y2": 60}})
+    ck("degenerate crop rejected", bad.status_code == 400, bad.get_json())
+
+    r = cl.get("/img/crop/%s?box=%d,%d,%d,%d"
+               % (ct["cand_id"], adj_box["x1"], adj_box["y1"], adj_box["x2"], adj_box["y2"]))
+    plain = cl.get("/img/crop/%s" % ct["cand_id"])
+    ck("corrected crop renders", r.status_code == 200 and len(r.data) > 500)
+    ck("corrected crop differs from the detector crop", r.data != plain.data,
+       "%d vs %d bytes" % (len(r.data), len(plain.data)))
+    ck("hand-typed out-of-frame crop refused",
+       cl.get("/img/crop/%s?box=-4,0,20,20" % ct["cand_id"]).status_code == 400)
+    ck("clean context view available for the editor",
+       cl.get("/img/context/%s?box=0" % ct["cand_id"]).status_code == 200)
+
+    # ---- a browser must not answer for the server ----
+    # Nothing set a cache policy on /api/*, so browsers cached the JSON and a
+    # measured one answered /api/analytics with 200 from cache while the server
+    # was stopped: figures that never arrive, and a log that swears it was fine.
+    ck("an answer about the review is never cached",
+       all(cl.get(u_).headers.get("Cache-Control") == "no-store"
+           for u_ in ("/api/analytics", "/api/config", "/healthz", "/")),
+       {u_: cl.get(u_).headers.get("Cache-Control")
+        for u_ in ("/api/analytics", "/healthz", "/")})
+    ck("but a picture still is",
+       "max-age" in (cl.get("/img/crop/%s" % ct["cand_id"]).headers.get("Cache-Control") or ""),
+       cl.get("/img/crop/%s" % ct["cand_id"]).headers.get("Cache-Control"))
+
+    _js = Path(__file__).resolve().parent.parent / "catreview" / "static"
+    common_js = (_js / "common.js").read_text(encoding="utf-8")
+    ck("a 200 that is not JSON is an error, not empty data",
+       "unreadable" in common_js and "could not be read as JSON" in common_js)
+    ck("a read is retried, a write never is",
+       "const idempotent = method === 'GET' || method === 'HEAD';" in common_js
+       and "idempotent && attempt < CR.RETRIES.length" in common_js)
+    ck("every data page loads through the watchdog",
+       all("CR.watchdog(" in (_js / f_).read_text(encoding="utf-8")
+           for f_ in ("index.js", "grid.js", "annotations.js",
+                      "crop_review.js", "frame_boxes.js")),
+       [f_ for f_ in ("index.js", "grid.js", "annotations.js", "crop_review.js",
+                      "frame_boxes.js")
+        if "CR.watchdog(" not in (_js / f_).read_text(encoding="utf-8")])
+    ck("a failed load leaves a banner up instead of a fading toast",
+       "cr-banner" in common_js and "visibilitychange" in common_js
+       and "window.addEventListener('online'" in common_js)
+    # a person's second click is not noise: dropping it left the annotations
+    # page showing one page of rows under the label of the next one
+    ck("a load asked for while one is running is queued, not dropped",
+       "if (inflight) { pending = true; return; }" in common_js
+       and "if (pending) { pending = false; go(true); }" in common_js)
+    ck("a retry does not overwrite the failure it is retrying",
+       "if (healthy || errored) return;" in common_js)
+    # a top-up that fails drains the buffer into an empty well whose copy
+    # asserts the queue is finished -- which is a claim about the data
+    ck("a failed top-up raises the banner rather than a fading toast",
+       all("if (failed && feed) feed();" in (_js / f_).read_text(encoding="utf-8")
+           and "Refill failed" not in (_js / f_).read_text(encoding="utf-8")
+           for f_ in ("crop_review.js", "grid.js")))
+    # SVG attributes and canvas strokes cannot take a var(), so scripts carry
+    # literal colours -- and those go stale silently the moment the theme is
+    # re-stepped. Every one of them must still be a colour the stylesheet owns.
+    _css = (Path(__file__).resolve().parent.parent / "catreview" / "static"
+            / "catreview.css").read_text(encoding="utf-8").lower()
+    import re as _rehex
+    _stale = sorted({h for f_ in sorted(_js.glob("*.js"))
+                     for h in _rehex.findall(r"#[0-9a-fA-F]{6}",
+                                             f_.read_text(encoding="utf-8"))
+                     if h.lower() not in _css})
+    ck("no script paints in a colour the theme no longer has", not _stale, _stale)
+
+    ck("but topping up never throws the reviewer onto another candidate",
+       "buf.length ? refillOnce() : loadNext()" in
+       (_js / "crop_review.js").read_text(encoding="utf-8")
+       and "tiles.length ? refillOnce() : load()" in
+       (_js / "grid.js").read_text(encoding="utf-8"))
+
+    # ---- grid triage: bulk writes stay per-row durable and stay labelled ----
+    gj = cl.get("/api/next?task_type=crop_label&n=6&annotator=grid&lease_all=1"
+                "&thumbs=1").get_json()
+    gts = gj["tasks"]
+    ck("grid page served", len(gts) >= 4, len(gts))
+    ck("grid tasks carry a thumbnail url",
+       all("thumb" in t["urls"] for t in gts), gts[0]["urls"].get("thumb"))
+    leased = {r["cand_id"] for r in store.conn().execute(
+        "SELECT cand_id FROM leases WHERE annotator='grid'")}
+    ck("every tile on the page is leased, not just the first",
+       leased >= {t["cand_id"] for t in gts}, len(leased))
+
+    gids = [t["cand_id"] for t in gts[:4]]
+    jl_before = sum(1 for _ in open(cfg.journal_path, encoding="utf-8"))
+    r = cl.post("/api/label_batch", json={
+        "items": [{"cand_id": c, "label": "not_animal"} for c in gids] +
+                 [{"cand_id": "no_such_candidate", "label": "cat"}],
+        "annotator": "grid", "queue": None, "task_type": "crop_label"})
+    body = r.get_json()
+    ck("sweep writes every row it can", len(body["saved"]) == len(gids), body["saved"])
+    ck("a bad row in a sweep is reported, not silently dropped",
+       len(body["failed"]) == 1 and body["failed"][0]["cand_id"] == "no_such_candidate",
+       body["failed"])
+    jl_after = sum(1 for _ in open(cfg.journal_path, encoding="utf-8"))
+    ck("a sweep is one durable journal line per row, not one per sweep",
+       jl_after - jl_before == len(gids), "%d new lines for %d rows"
+       % (jl_after - jl_before, len(gids)))
+    rows = [store.get_label(c) for c in gids]
+    ck("sweep labels are stamped view_used=grid",
+       all(x and x["view_used"] == "grid" for x in rows),
+       [x["view_used"] for x in rows if x])
+    ck("sweep labels record the batch size in the note",
+       all(x and "batch of %d" % (len(gids) + 1) in (x["note"] or "") for x in rows),
+       rows[0]["note"] if rows[0] else None)
+    ck("a sweep records no per-candidate duration",
+       all(x and x["duration_ms"] is None for x in rows))
+
+    r = cl.post("/api/undo_batch", json={"cand_ids": gids, "annotator": "grid"})
+    ck("a sweep is withdrawn exactly, by id",
+       sorted(r.get_json()["removed"]) == sorted(gids), r.get_json()["removed"])
+    ck("withdrawn candidates return to the queue",
+       all(store.get_label(c) is None for c in gids))
+
+    sk = [t["cand_id"] for t in gts[4:6]] or gids[:1]
+    r = cl.post("/api/skip", json={"cand_ids": sk, "annotator": "grid",
+                                   "task_type": "crop_label"})
+    ck("a selection can be deferred in one call",
+       r.status_code == 200 and sorted(r.get_json()["skipped_ids"]) == sorted(sk),
+       r.get_json().get("skipped_ids"))
+    ck("deferred tiles are withheld from the next page",
+       not (set(sk) & {t["cand_id"] for t in store.next_tasks(
+           task_type="crop_label", annotator="grid", limit=40)}))
+
+    held = [t["cand_id"] for t in gts]
+    rel = cl.post("/api/release", json={"cand_ids": held, "annotator": "grid"})
+    ck("closing a grid page hands its leases back",
+       rel.status_code == 200 and not {r["cand_id"] for r in store.conn().execute(
+           "SELECT cand_id FROM leases WHERE annotator='grid'")} & set(held),
+       rel.get_json())
+    other = cl.post("/api/release", json={"cand_ids": held, "annotator": "someone_else"})
+    ck("a release never drops another reviewer's hold",
+       other.get_json()["released"] == 0, other.get_json())
+
+    # malformed input is a 400 with a reason, never a traceback
+    shapes = [({"items": "nope"}, "items not a list"),
+              ({"items": ["abc"]}, "items are not objects"),
+              ({"items": [None]}, "items are null"),
+              ({"items": []}, "items empty")]
+    ck("malformed sweeps are refused cleanly",
+       all(cl.post("/api/label_batch", json=body).status_code == 400 for body, _ in shapes),
+       [name for body, name in shapes
+        if cl.post("/api/label_batch", json=body).status_code != 400])
+    ck("a string is not a list of ids",
+       cl.post("/api/skip", json={"cand_ids": "x"}).status_code == 400
+       and cl.post("/api/undo_batch", json={"cand_ids": "x"}).status_code == 400)
+    ck("junk query parameters fall back instead of erroring",
+       cl.get("/api/next?n=abc").status_code == 200
+       and cl.get("/api/analytics?days=abc").status_code == 200)
+
+    # the lease is taken in the same transaction as the select, so a second
+    # reviewer cannot be handed a page the first one just claimed
+    cl.post("/api/release", json={"cand_ids": [t["cand_id"] for t in gts],
+                                  "annotator": "grid"})
+    a1 = cl.get("/api/next?task_type=crop_label&n=5&annotator=claimA&lease_all=1").get_json()
+    a2 = cl.get("/api/next?task_type=crop_label&n=5&annotator=claimB&lease_all=1").get_json()
+    ck("a claimed page is not served to the next reviewer",
+       not ({t["cand_id"] for t in a1["tasks"]} & {t["cand_id"] for t in a2["tasks"]}),
+       "%d vs %d" % (len(a1["tasks"]), len(a2["tasks"])))
+    ck("single review claims only the candidate it shows",
+       len([r for r in store.conn().execute(
+           "SELECT 1 FROM leases WHERE annotator='claimC'")]) <= 1,
+       cl.get("/api/next?task_type=crop_label&n=6&annotator=claimC").status_code)
+
+    # grid never displays the two on-disk checks, and they are a stat() each
+    ck("grid payloads skip the image stats they never show",
+       all(t["has_crop_file"] is None and t["frame_exists"] is None
+           for t in cl.get("/api/next?task_type=crop_label&n=3&annotator=statless"
+                           "&thumbs=1").get_json()["tasks"]))
+    ck("single review still reports whether the crop file is there",
+       all(t["has_crop_file"] is not None
+           for t in cl.get("/api/next?task_type=crop_label&n=3&annotator=statful"
+                           ).get_json()["tasks"]))
+
+    # a queue whose frames are outside the image roots must be findable
+    roots = cl.get("/api/image_roots").get_json()
+    ck("image roots are reported for diagnosis",
+       "image_roots" in roots and "unreachable" in roots, sorted(roots))
+
+    too_many = cl.post("/api/label_batch", json={
+        "items": [{"cand_id": "x%d" % i, "label": "cat"} for i in range(201)],
+        "annotator": "grid"})
+    ck("oversized sweeps refused", too_many.status_code == 400, too_many.get_json())
+
+    # ---- analytics feed for the overview page ----
+    an = cl.get("/api/analytics").get_json()
+    ck("analytics carries every panel's data",
+       all(k in an for k in ("totals", "by_label", "throughput", "queues", "pace", "agreement")),
+       sorted(an))
+    ck("analytics counts the corrected crops", an["totals"]["n_crop_adjusted"] >= 1,
+       an["totals"]["n_crop_adjusted"])
+    ck("analytics lists the whole vocabulary in order",
+       [d["label"] for d in an["by_label"]] == list(LABEL_VOCAB),
+       [d["label"] for d in an["by_label"]])
+    ck("analytics separates swept labels from considered ones",
+       "by_view_used" in an, an.get("by_view_used"))
+    # a candidate the model never scored is not a disagreement
+    ck("agreement compares only candidates the model actually scored",
+       "n_unscored" in an["agreement"]
+       and all(c["auto"] for c in an["agreement"]["cells"]),
+       an["agreement"])
+    ck("the throughput chart states the window it is showing",
+       an["throughput"].get("window") and "charted" in an["throughput"],
+       an["throughput"].get("window"))
+
+    # ---- durability: journal survives a lost DB row ----
+    victim = written[0][0]
+    with sqlite3.connect(str(cfg.db_path)) as cx:
+        cx.execute("DELETE FROM labels WHERE cand_id=?", (victim,))
+        cx.commit()
+    with sqlite3.connect(str(cfg.db_path)) as cx:
+        cx.execute("DELETE FROM labels WHERE cand_id=?", (ct["cand_id"],))
+        cx.commit()
+    store2 = LabelStore(cfg.db_path, cfg.journal_path)
+    rec = store2.replay_journal()
+    ck("journal replay restores a lost label",
+       store2.get_label(victim) is not None, json.dumps(rec))
+    ck("journal replay restores the corrected crop",
+       store2.get_label(ct["cand_id"]) is not None
+       and json.loads(store2.get_label(ct["cand_id"])["crop_box"]) == adj_box)
+    ck("journal file fsynced on disk", os.path.getsize(cfg.journal_path) > 0)
+    # A withdrawal is journalled too. Replaying it as an insert used to abort
+    # the whole recovery on its first occurrence, and tolerating it as an
+    # insert would resurrect a label a human had taken back.
+    keep = gids[0]
+    cl.post("/api/label", json={"cand_id": keep, "label": "cat", "annotator": "selftest"})
+    cl.delete("/api/label/%s?annotator=selftest" % keep)
+    rec2 = LabelStore(cfg.db_path, cfg.journal_path).replay_journal()
+    ck("journal replay does not choke on a withdrawal", rec2["deleted"] >= 1, json.dumps(rec2))
+    ck("journal replay never resurrects a withdrawn label",
+       store2.get_label(keep) is None, store2.get_label(keep))
+
+    # A row can also be removed by something that writes only to label_events --
+    # the duplicate-encounter cleanup in this project does exactly that. Replay
+    # must not undo it just because the journal never heard about it.
+    ghost = gids[1]
+    cl.post("/api/label", json={"cand_id": ghost, "label": "cat", "annotator": "selftest"})
+    with sqlite3.connect(str(cfg.db_path)) as cx:
+        cx.execute("DELETE FROM labels WHERE cand_id=?", (ghost,))
+        cx.execute("INSERT INTO label_events(cand_id,action,annotator,labeled_at) "
+                   "VALUES(?,?,?,?)", (ghost, "delete_duplicate_encounter", "cleanup",
+                                       "1970-01-01T00:00:00+00:00"))
+        cx.commit()
+    store3 = LabelStore(cfg.db_path, cfg.journal_path)
+    rec3 = store3.replay_journal()
+    ck("replay honours a removal only the audit trail recorded",
+       store3.get_label(ghost) is None and rec3["reconciled_deletes"] >= 1, json.dumps(rec3))
+
+    # ---- a 1.0 database is upgraded where it stands ----
+    old_db = Path(root) / "schema10.sqlite"
+    with sqlite3.connect(str(old_db)) as cx:
+        cx.executescript(SCHEMA_10_SQL)
+        cx.execute("INSERT INTO schema_meta(key,value) VALUES('schema_version','1.0')")
+        cx.execute("INSERT INTO labels(cand_id,image_id,det_idx,seq,label,annotator,"
+                   "labeled_at,label_source) VALUES('old1','img',0,'seqA','cat','before',"
+                   "'2026-01-01T00:00:00+00:00','human')")
+        cx.commit()
+    up = LabelStore(old_db)
+    cols = {r["name"] for r in up.conn().execute("PRAGMA table_info(labels)")}
+    ck("1.0 database migrates in place",
+       up.schema_version() == SCHEMA_VERSION and "crop_box" in cols,
+       "%s cols=%d" % (up.schema_version(), len(cols)))
+    ck("migration keeps the labels that were already there",
+       up.get_label("old1") is not None and up.get_label("old1")["annotator"] == "before")
+    ck("re-opening a migrated database is a no-op",
+       LabelStore(old_db).schema_version() == SCHEMA_VERSION)
+
+    # ---- export ----
+    report = export_all(store2, cfg, date="19700101", val_frac=0.34)
+    import pyarrow.parquet as pq
+    vt = pq.read_table(report["paths"]["verified_parquet"])
+    need = ["cand_id", "image_id", "det_idx", "seq", "label", "annotator", "labeled_at",
+            "label_source", "boxes", "split", "split_key"]
+    ck("verified parquet has contract columns",
+       all(c in vt.column_names for c in need),
+       [c for c in need if c not in vt.column_names] or vt.column_names)
+    ck("label_source is human throughout",
+       set(vt.column("label_source").to_pylist()) == {"human"})
+    ck("no automated columns in verified parquet",
+       not ({"siglip_cat", "llm_verdict", "siglip_top1"} & set(vt.column_names)))
+    at = pq.read_table(report["paths"]["automated_parquet"])
+    ck("automated evidence exported separately",
+       "siglip_cat" in at.column_names and "label" not in at.column_names, at.column_names)
+
+    # split integrity
+    seqs = vt.column("seq").to_pylist(); sp = vt.column("split").to_pylist()
+    m = {}
+    straddle = 0
+    for s, v in zip(seqs, sp):
+        if m.setdefault(s, v) != v:
+            straddle += 1
+    ck("no sequence straddles train/val", straddle == 0 and report["seq_straddles_split"] == 0,
+       "straddles=%d over %d sequences" % (straddle, len(m)))
+    ck("split is a pure function of seq",
+       all(seq_split(s, 0.34) == v for s, v in zip(seqs, sp)))
+    ck("split_key names the partition key",
+       set(vt.column("split_key").to_pylist()) == {"seq"})
+    ck("both splits populated", set(sp) >= {"train", "val"}, sorted(set(sp)))
+
+    yroot = Path(report["paths"]["yolo_dir"])
+    ck("yolo dataset.yaml written", (yroot / "dataset.yaml").exists())
+    ck("yolo images/labels split dirs",
+       all((yroot / a / b).is_dir() for a in ("images", "labels") for b in ("train", "val")))
+    lbl_files = list((yroot / "labels").rglob("*.txt"))
+    # one of the three annotated frames is a whole-frame `unsure` and is
+    # excluded on purpose -- see the check below
+    ck("yolo label files written", len(lbl_files) >= 2, len(lbl_files))
+    unsure_frames = [r["image_id"] for r in store2.conn().execute(
+        "SELECT image_id FROM labels WHERE task_type='frame_boxes' AND label='unsure'")]
+    ck("a frame marked unsure is left out of the detection export, not written "
+       "as a confirmed negative",
+       report["yolo"]["n_unsure_frames_excluded"] >= 1
+       and not any((yroot / "labels" / sp / (i + ".txt")).exists()
+                   for i in unsure_frames for sp in ("train", "val")),
+       "%d excluded, unsure frames: %s"
+       % (report["yolo"]["n_unsure_frames_excluded"], unsure_frames))
+    ck("yolo negatives are empty label files",
+       any(p.stat().st_size == 0 for p in lbl_files),
+       report["yolo"]["n_negative_frames"])
+    nonempty = [p for p in lbl_files if p.stat().st_size > 0]
+    if nonempty:
+        f0 = nonempty[0].read_text().strip().split("\n")[0].split()
+        ck("yolo rows are normalised cls cx cy w h",
+           len(f0) == 5 and all(0.0 <= float(v) <= 1.0 for v in f0[1:]), f0)
+    ck("dataset.yaml names split key",
+       "seq" in (yroot / "dataset.yaml").read_text())
+
+    croot = Path(report["paths"]["crop_dir"])
+    ck("crop manifest written", Path(report["paths"]["crop_manifest"]).exists())
+    ck("verified parquet carries the corrected crop",
+       "crop_box" in vt.column_names
+       and any(v for v in vt.column("crop_box").to_pylist()),
+       [v for v in vt.column("crop_box").to_pylist() if v][:1])
+    mt = pq.read_table(report["paths"]["crop_manifest"])
+    ck("crop manifest carries seq + split",
+       "seq" in mt.column_names and "split" in mt.column_names, mt.column_names)
+    ck("crop manifest flags the corrected crops",
+       "crop_adjusted" in mt.column_names and any(mt.column("crop_adjusted").to_pylist()),
+       report["crops"].get("n_crop_adjusted_recut"))
+    recut = [r for r, a in zip(mt.column("rel_path").to_pylist(),
+                               mt.column("crop_adjusted").to_pylist()) if a]
+    ck("corrected crops are re-cut files, not links to the detector cut",
+       bool(recut) and all((croot / r).is_file() and not (croot / r).is_symlink()
+                           for r in recut), recut[:1])
+    ck("crop class dirs created",
+       any((croot / s).is_dir() for s in ("train", "val")),
+       sorted(p.name for p in croot.iterdir()))
+    ck("unsure crops parked outside train/val",
+       "excluded" in set(mt.column("split").to_pylist()) or
+       not any(l == "unsure" for l in mt.column("label").to_pylist()))
+    ck("export report written", Path(report["paths"]["report"]).exists())
+
+    # ---- an export is a snapshot, not an accumulation ----
+    # Both layouts only ever added files, so a second export on the same date
+    # merged itself into the first and put the same frame in train AND val --
+    # the image-level leakage the seq split exists to prevent, by the back door.
+    import glob as _glob
+    from collections import defaultdict as _dd
+    exp2 = Path(root) / "exp_snapshot"
+    export_all(store2, cfg, date="20260202", val_frac=0.2, out_dir=exp2)
+    rep2 = export_all(store2, cfg, date="20260202", val_frac=0.9, out_dir=exp2)
+    imgs = [os.path.relpath(x, exp2 / "yolo_20260202")
+            for x in _glob.glob(str(exp2 / "yolo_20260202" / "images" / "*" / "*"))]
+    where = _dd(list)
+    for x in imgs:
+        where[os.path.basename(x)].append(os.path.dirname(x))
+    straddle = {k: v for k, v in where.items() if len(set(v)) > 1}
+    ck("re-exporting the same date replaces, never merges",
+       not straddle and rep2["yolo"]["replaced_existing"], straddle or imgs)
+
+    # crop_adjusted must mean "this file IS the corrected rectangle"
+    adj_cand = None
+    for r in store2.conn().execute(
+            "SELECT l.cand_id FROM labels l JOIN tasks t ON t.cand_id=l.cand_id "
+            "WHERE l.task_type='crop_label' AND t.crop_path IS NOT NULL LIMIT 1"):
+        adj_cand = r["cand_id"]
+    if adj_cand:
+        def _cut(box):
+            store2.put_label(adj_cand, "dog", "selftest", crop_box=box)
+            rr = export_all(store2, cfg, date="20260303", val_frac=0.2, out_dir=exp2)
+            row = [m for m in pq.read_table(rr["paths"]["crop_manifest"]).to_pylist()
+                   if m["cand_id"] == adj_cand][0]
+            f = Path(rr["paths"]["crop_dir"]) / row["rel_path"]
+            import hashlib as _h
+            return row["crop_adjusted"], f.is_symlink(), _h.sha1(f.read_bytes()).hexdigest()
+        a0, l0, _ = _cut(None)
+        a1, l1, h1 = _cut({"x1": 10, "y1": 10, "x2": 140, "y2": 140})
+        a2, l2, h2 = _cut({"x1": 260, "y1": 180, "x2": 700, "y2": 560})
+        ck("an unadjusted crop is still linked, not copied", (not a0) and l0)
+        ck("a corrected crop is a real re-cut file, not a link to the rejected one",
+           a1 and a2 and not l1 and not l2, "adjusted=%s/%s islink=%s/%s" % (a1, a2, l1, l2))
+        ck("moving the rectangle changes the exported image", h1 != h2, "%s vs %s" % (h1[:8], h2[:8]))
+
+    # ---- undo follows the audit trail, not a one-second timestamp ----
+    uA, uB = [r["cand_id"] for r in store2.conn().execute(
+        "SELECT cand_id FROM tasks WHERE task_type='crop_label' ORDER BY cand_id LIMIT 2")]
+    for c_ in (uA, uB):
+        store2.delete_label(c_, annotator="undotest")
+    store2.put_label(uA, "cat", "undotest")
+    time.sleep(1.1)
+    store2.put_label(uB, "dog", "undotest")
+    store2.put_label(uA, "not_animal", "undotest")     # the reviewer's last action
+    ck("undo withdraws the reviewer's own last decision, not a neighbour's",
+       (store2.undo_last("undotest") or {}).get("cand_id") == uA
+       and store2.get_label(uB) is not None)
+
+    # ---- a withdrawn candidate goes back to everyone ----
+    store2.put_label(uB, "cat", "leasetest")
+    store2.lease(uB, "leasetest")
+    store2.delete_label(uB, annotator="leasetest")
+    ck("withdrawing a label releases its lease",
+       store2.conn().execute("SELECT COUNT(*) n FROM leases WHERE cand_id=?",
+                             (uB,)).fetchone()["n"] == 0)
+    store2.skip(uB, "scopetest")
+    ck("the deferral count is scoped like the counts beside it",
+       store2.counts("no_such_queue", "crop_label", "scopetest")["n_skipped"] == 0
+       and store2.counts(None, "crop_label", "scopetest")["n_skipped"] >= 1)
+
+    # ---- a cache key describes the render ----
+    from catreview.imaging import Renderer
+    rend = Renderer(cfg)
+    ct = store2.get_task(uA)
+    if ct and ct.get("x1") is not None:
+        before = (rend.frame(ct), rend.context(ct))
+        moved = dict(ct); moved.update(x1=31.0, y1=31.0, x2=301.0, y2=301.0)
+        ck("moving the detection box re-renders instead of serving the old picture",
+           rend.frame(moved) != before[0] and rend.context(moved) != before[1])
+
+    # ---- no request shape returns a traceback ----
+    fb_id = ftasks[4]["cand_id"] if len(ftasks) > 4 else ftasks[0]["cand_id"]
+    five_hundreds = {
+        "box without a label": cl.post("/api/label", json={
+            "cand_id": fb_id, "task_type": "frame_boxes",
+            "boxes": [{"x1": 1, "y1": 1, "x2": 5, "y2": 5}]}).status_code,
+        "non-finite crop_box": cl.post("/api/label", json={
+            "cand_id": uA, "label": "cat",
+            "crop_box": {"x1": float("inf"), "y1": 0, "x2": 50, "y2": 50}}).status_code,
+        "json array body": cl.post("/api/label", json=[]).status_code,
+        "val_frac not a number": cl.post("/api/export", json={"val_frac": "abc"}).status_code,
+        "val_frac out of range": cl.post("/api/export", json={"val_frac": 5}).status_code,
+        "date not a date": cl.post("/api/export", json={"date": "yesterday"}).status_code,
+    }
+    ck("every malformed request is a 400, never a traceback",
+       all(v == 400 for v in five_hundreds.values()),
+       {k: v for k, v in five_hundreds.items() if v != 400})
+    ck("a junk image size falls back instead of erroring",
+       cl.get("/img/crop/%s?w=abc" % uA).status_code == 200)
+
+    # ---- the request's database handle is handed back ----
+    ck("a request releases its database connection",
+       store2.close_local() in (True, False)
+       and getattr(store2._local, "conn", None) is None)
+
+    # ---- undo stays inside the job the reviewer is doing ----
+    for c_ in (uA, uB):
+        store2.delete_label(c_, annotator="scoped")
+    fbx = ftasks[5]["cand_id"] if len(ftasks) > 5 else ftasks[0]["cand_id"]
+    store2.delete_label(fbx, annotator="scoped")
+    store2.put_label(fbx, "cat", "scoped",
+                     boxes=[{"x1": 1, "y1": 1, "x2": 9, "y2": 9, "label": "cat"}])
+    ck("undo on the crop page cannot reach a frame annotation",
+       cl.post("/api/undo", json={"annotator": "scoped", "task_type": "crop_label"})
+         .status_code == 404 and store2.get_label(fbx) is not None)
+    ufr = cl.post("/api/undo", json={"annotator": "scoped", "task_type": "frame_boxes"}).get_json()
+    ck("undo on the frames page still withdraws the frame", ufr.get("cand_id") == fbx)
+    ck("undo reports which label it withdrew, so the strip can un-count it",
+       ufr.get("saved_label") == "cat", ufr.get("saved_label"))
+
+    # ---- the progress denominator does not move when you label ----
+    nx = cl.get("/api/next?task_type=crop_label&n=2&annotator=denom&full_stats=1").get_json()
+    lb = cl.post("/api/label", json={"cand_id": nx["tasks"][0]["cand_id"], "label": "cat",
+                                     "annotator": "denom", "task_type": "crop_label"}).get_json()
+    ck("the progress denominator is the same before and after a label",
+       nx["stats"]["n_tasks"] == lb["stats"]["n_tasks"],
+       "%s then %s" % (nx["stats"]["n_tasks"], lb["stats"]["n_tasks"]))
+
+    # ---- "still to judge" is broken down by what is left, not what is done ----
+    an2 = cl.get("/api/analytics").get_json()
+    ck("the remaining breakdown sums to the remaining count",
+       sum(an2["remaining_by_task_type"].values()) == an2["totals"]["n_remaining"],
+       "%s vs %s" % (an2["remaining_by_task_type"], an2["totals"]["n_remaining"]))
+
+    # ---- a blank annotator name is not a request for everyone's work ----
+    store2.put_label(uA, "cat", "someone_else")
+    blank = cl.get("/api/labels?annotator=&limit=50").get_json()
+    ck("a blank annotator name returns nobody, not everybody",
+       blank["total"] == 0, blank["total"])
+    ck("an explicit 'all' still returns every annotator",
+       cl.get("/api/labels?annotator=all&limit=50").get_json()["total"] >= 1)
+    # the browser must read back under the identity the server writes under:
+    # a label posted with no annotator is filed against DEFAULT_ANNOTATOR, so
+    # every page has to be told that name or "my annotations" comes up empty
+    ck("pages are told the identity the server writes under",
+       ('data-default="%s"' % app.config["DEFAULT_ANNOTATOR"]) in
+       cl.get("/review").get_data(as_text=True),
+       app.config["DEFAULT_ANNOTATOR"])
+    who = app.config["DEFAULT_ANNOTATOR"]
+    anon = cl.post("/api/label", json={"cand_id": uB, "label": "cat"}).get_json()
+    ck("a label with no annotator is filed under the server's name",
+       anon["saved"]["annotator"] == who, anon["saved"]["annotator"])
+    ck("and reading back under that same name finds it",
+       cl.get("/api/labels?annotator=%s&limit=50" % who).get_json()["total"] >= 1)
+
+    # ---- accounts, the gate, invitations and delegation ----
+    import re as _re
+    from catreview.accounts import Accounts, AccountError, hash_password
+    from catreview import auth as authmod
+
+    # its own root: a separate accounts database, its own labels, and its own
+    # queue, so the identity checks below see only what this section wrote
+    gated_root = Path(root) / "gated"
+    build(gated_root)
+    acfg = Config(root=str(gated_root))
+    acfg.ensure_dirs()
+    load_into(LabelStore(acfg.db_path, acfg.journal_path), acfg.queue_dir)
+    astore = Accounts(acfg.accounts_db)
+
+    ck("the accounts database is not the annotation database",
+       str(acfg.accounts_db) != str(acfg.db_path)
+       and "auth" in str(acfg.accounts_db), str(acfg.accounts_db))
+
+    # a hash made elsewhere is enough to give somebody the same login here,
+    # with no plaintext password in between
+    seeded_hash = hash_password("imported-password-9")
+    boss = astore.create_user("boss", pw_hash=seeded_hash, role="owner")
+    ck("an account can be seeded from an existing password hash",
+       astore.verify_password("boss", "imported-password-9") is not None)
+    ck("and a wrong password against a seeded account still fails",
+       astore.verify_password("boss", "imported-password-8") is None)
+    ck("a password hash is scrypt with its parameters beside it",
+       seeded_hash.startswith("scrypt$n=") and seeded_hash.count("$") == 3,
+       seeded_hash.split("$")[1])
+
+    for f in (str(acfg.accounts_db), str(acfg.session_key_path)):
+        pass
+    gapp = create_app(acfg, annotator="anon", require_login=True)
+    gcl = gapp.test_client()
+
+    ck("every page is behind the gate",
+       all(gcl.get(p_).status_code in (302, 303) for p_ in ("/", "/review", "/grid",
+                                                            "/frames", "/annotations")))
+    ck("an api call answers json, not a redirect to a login form",
+       gcl.get("/api/analytics").status_code == 401)
+    ck("the health check and the login form stay public",
+       gcl.get("/healthz").status_code == 200 and gcl.get("/login").status_code == 200)
+    ck("the browser's automatic icon request is answered, not sent to sign in",
+       gcl.get("/favicon.ico").status_code == 204)
+    _tpl = Path(__file__).resolve().parent.parent / "catreview" / "templates"
+    ck("no page carries the cat emoji favicon",
+       all("128049" not in (_tpl / f).read_text(encoding="utf-8")
+           and 'rel="icon"' not in (_tpl / f).read_text(encoding="utf-8")
+           for f in ("base.html", "login.html")))
+    ck("a wrong password is refused",
+       gcl.post("/login", data={"username": "boss", "password": "nope"}).status_code == 401)
+    ck("the right password signs in",
+       gcl.post("/login", data={"username": "boss",
+                                "password": "imported-password-9"}).status_code in (302, 303))
+    ck("and the pages open once signed in", gcl.get("/review").status_code == 200)
+
+    page = gcl.get("/review").get_data(as_text=True)
+    tok = _re.search(r'name="csrf-token" content="([^"]*)"', page).group(1)
+    ck("the page carries a csrf token", bool(tok))
+    gt = gcl.get("/api/next?task_type=crop_label&n=3").get_json()["tasks"]
+    ck("a write without the csrf token is refused",
+       gcl.post("/api/label", json={"cand_id": gt[0]["cand_id"],
+                                    "label": "cat"}).status_code == 403)
+    okw = gcl.post("/api/label", json={"cand_id": gt[0]["cand_id"], "label": "cat",
+                                       "annotator": "impostor"},
+                   headers={"X-CSRF-Token": tok})
+    ck("a write with it is accepted", okw.status_code == 200)
+    ck("a label is attributed to the account, not to what the browser claimed",
+       okw.get_json()["saved"]["annotator"] == "boss",
+       okw.get_json()["saved"]["annotator"])
+    swept = gcl.post("/api/label_batch",
+                     json={"items": [{"cand_id": gt[1]["cand_id"], "label": "dog"}],
+                           "annotator": "impostor"}, headers={"X-CSRF-Token": tok})
+    astore2 = Accounts(acfg.accounts_db)
+    lstore = LabelStore(acfg.db_path, acfg.journal_path)
+    ck("a grid sweep cannot file work under another name",
+       swept.status_code == 200
+       and {r["annotator"] for r in lstore.conn().execute(
+           "SELECT DISTINCT annotator FROM labels")} == {"boss"},
+       [r["annotator"] for r in lstore.conn().execute(
+           "SELECT DISTINCT annotator FROM labels")])
+
+    # invitations
+    itok, inv = astore.create_invite(boss["id"], role="member", note="a reviewer")
+    ck("an invite token is stored only as a hash",
+       itok not in open(str(acfg.accounts_db), "rb").read().decode("latin-1"))
+    icl = gapp.test_client()
+    ck("a bad invite token is refused", icl.get("/invite/" + "z" * 43).status_code == 410)
+    ck("a good one opens", icl.get("/invite/" + itok).status_code == 200)
+    ck("redeeming it creates the account and signs them in",
+       icl.post("/invite/" + itok, data={"username": "fieldhand",
+                                         "password": "purple-mango-77"}).status_code in (302, 303)
+       and icl.get("/review").status_code == 200)
+    ck("an invite cannot be redeemed twice",
+       gapp.test_client().get("/invite/" + itok).status_code == 410)
+    ck("a member cannot reach the members page", icl.get("/admin").status_code == 403)
+    ck("an administrator can", gcl.get("/admin").status_code == 200)
+
+    # delegation
+    hand = astore.by_name("fieldhand")
+    asg = astore.create_assignment(hand["id"], 25, surface="crop", created_by=boss["id"],
+                                   note="first week")
+    ck("work can be delegated", asg["target"] == 25 and asg["state"] == "open")
+    try:
+        astore.create_assignment(hand["id"], 5, surface="crop", created_by=boss["id"])
+        ck("one open target per person per surface", False, "a second was allowed")
+    except AccountError as e:
+        ck("one open target per person per surface", True, str(e)[:60])
+    seen_mine = icl.get("/api/my_assignments").get_json()["assignments"]
+    ck("the member is shown what they were asked to do",
+       len(seen_mine) == 1 and seen_mine[0]["target"] == 25 and seen_mine[0]["done"] == 0,
+       seen_mine)
+    ck("progress counts only work done after the target was set",
+       seen_mine[0]["done"] == 0 and seen_mine[0]["remaining"] == 25)
+    astore.cancel_assignment(asg["id"])
+    ck("a cancelled target frees the surface",
+       astore.create_assignment(hand["id"], 9, surface="crop",
+                                created_by=boss["id"])["state"] == "open")
+
+    # sessions end when they should
+    ck("changing a password signs other browsers out",
+       (lambda other: (astore.set_password(boss["id"], "another-password-11"),
+                       other.get("/review").status_code)[1] in (302, 303))(
+           (lambda c: (c.post("/login", data={"username": "boss",
+                                              "password": "imported-password-9"}), c)[1])(
+               gapp.test_client())))
+    ck("disabling an account ends its sessions",
+       (lambda: (astore.set_active(hand["id"], False),
+                 icl.get("/review").status_code)[1] in (302, 303))())
+
+    # login throttling
+    tcl = gapp.test_client()
+    codes = [tcl.post("/login", data={"username": "boss", "password": "wrong%d" % i}
+                      ).status_code for i in range(9)]
+    ck("repeated failures are throttled", 429 in codes, codes)
+    # every test client shares one source address, so the lock this just earned
+    # would refuse the sign-ins the checks below need
+    astore.conn().execute("DELETE FROM throttle")
+
+    ck("the accounts database and the signing key are not group readable",
+       all((os.stat(f).st_mode & 0o077) == 0
+           for f in (str(acfg.accounts_db), str(acfg.session_key_path))
+           if os.path.exists(f)),
+       {f: oct(os.stat(f).st_mode & 0o777) for f in
+        (str(acfg.accounts_db), str(acfg.session_key_path)) if os.path.exists(f)})
+
+    # ---- the owner tier is a boundary, not a label ----
+    admin_u = astore.create_user("secadmin", "quiet-harbour-42", role="admin")
+    m1 = astore.create_user("secmember", "gentle-meadow-71", role="member")
+    m2 = astore.create_user("secother", "amber-lantern-88", role="member")
+
+    def _signin(u, pw):
+        c = gapp.test_client()
+        c.post("/login", data={"username": u, "password": pw})
+        t = _re.search(r'name="csrf-token" content="([^"]*)"',
+                       c.get("/review").get_data(as_text=True)).group(1)
+        return c, t
+
+    # the password change above revoked every one of the owner's sessions,
+    # this one included, so sign it back in on the password it now has
+    gcl, tok = _signin("boss", "another-password-11")
+    acl, atok = _signin("secadmin", "quiet-harbour-42")
+    acl.post("/admin/user", data={"csrf": atok, "uid": admin_u["id"], "what": "owner"})
+    ck("an administrator cannot make itself the owner",
+       astore.by_id(admin_u["id"])["role"] == "admin",
+       astore.by_id(admin_u["id"])["role"])
+    acl.post("/admin/user", data={"csrf": atok, "uid": m2["id"], "what": "owner"})
+    ck("nor make anybody else the owner", astore.by_id(m2["id"])["role"] == "member",
+       astore.by_id(m2["id"])["role"])
+    ck("an administrator cannot mint an owner invitation",
+       acl.post("/admin/invite",
+                data={"csrf": atok, "role": "owner", "hours": "48"}).status_code == 400)
+    _inv = gcl.post("/admin/invite", data={"csrf": tok, "role": "owner", "hours": "48"})
+    ck("the owner still can", _inv.status_code in (302, 303)
+       and "/login" not in (_inv.headers.get("Location") or ""),
+       _inv.headers.get("Location"))
+
+    # ---- an annotation belongs to whoever made it ----
+    o2cl, o2tok = _signin("secother", "amber-lantern-88")
+    ots = o2cl.get("/api/next?task_type=crop_label&n=3").get_json()["tasks"]
+    for t_ in ots[:2]:
+        o2cl.post("/api/label", json={"cand_id": t_["cand_id"], "label": "cat"},
+                  headers={"X-CSRF-Token": o2tok})
+    mine_a, mine_b = ots[0]["cand_id"], ots[1]["cand_id"]
+    m1cl, m1tok = _signin("secmember", "gentle-meadow-71")
+    ck("a reviewer cannot withdraw somebody else's annotation",
+       m1cl.delete("/api/label/" + mine_a,
+                   headers={"X-CSRF-Token": m1tok}).status_code == 403
+       and lstore.get_label(mine_a) is not None)
+    ck("nor sweep away a batch of them",
+       m1cl.post("/api/undo_batch", json={"cand_ids": [mine_a, mine_b]},
+                 headers={"X-CSRF-Token": m1tok}).status_code == 403
+       and lstore.get_label(mine_b) is not None)
+    ck("its author can withdraw their own",
+       o2cl.delete("/api/label/" + mine_a,
+                   headers={"X-CSRF-Token": o2tok}).status_code == 200)
+    ck("and an administrator can withdraw anybody's",
+       gcl.delete("/api/label/" + mine_b,
+                  headers={"X-CSRF-Token": tok}).status_code == 200)
+
+    # ---- signing out ends the session, it does not merely forget it ----
+    ecl, etok = _signin("secmember", "gentle-meadow-71")
+    before_epoch = astore.by_id(m1["id"])["session_epoch"]
+    ecl.post("/logout", data={"csrf": etok})
+    ck("signing out revokes the token, not just the cookie",
+       astore.by_id(m1["id"])["session_epoch"] > before_epoch,
+       "%s -> %s" % (before_epoch, astore.by_id(m1["id"])["session_epoch"]))
+
+    # ---- a cross-site form cannot sign somebody in ----
+    xcl = gapp.test_client()
+    ck("a sign-in posted from another site is refused",
+       xcl.post("/login", data={"username": "secother", "password": "amber-lantern-88"},
+                headers={"Origin": "http://evil.example"}).status_code == 403)
+    ck("and one posted from this page is not",
+       gapp.test_client().post(
+           "/login", data={"username": "secother",
+                           "password": "amber-lantern-88"}).status_code in (302, 303))
+
+    # ---- deleting the last account with dependents does not blow up ----
+    lone = Accounts(str(Path(root) / "lone.sqlite"))
+    o = lone.create_user("solo", "quiet-harbour-42", role="owner")
+    helper = lone.create_user("helper", "gentle-meadow-71", role="admin")
+    lone.create_invite(helper["id"], role="member")
+    lone.create_assignment(o["id"], 5, surface="any", created_by=helper["id"])
+    lone.delete_user(helper["id"])
+    ck("deleting somebody re-homes what they created instead of failing",
+       lone.by_name("helper") is None
+       and lone.conn().execute("SELECT COUNT(*) n FROM invites").fetchone()["n"] == 1)
+
+    # ---- the picture is a control ----
+    cjs = open(str(Path(__file__).resolve().parent.parent /
+                   "catreview" / "static" / "crop_review.js"), encoding="utf-8").read()
+    ck("clicking the picture opens the crop editor",
+       "$('mainimg').addEventListener('click'" in cjs and "enterAdjust(viewSurface())" in cjs)
+    ck("and it opens on the view that is on screen",
+       "function viewSurface()" in cjs and "ADJ_SURFACES.indexOf(VIEWS[view])" in cjs)
+    ck("the lit adjust-from button follows the surface being edited",
+       "syncOpenButtons" in cjs and "$('adjust').classList.add('on')" not in cjs)
+    ck("a second click cannot stack a second editor", "if (adj.opening) return;" in cjs)
+
+    # ---- a note is data, not markup ----
+    js = open(str(Path(__file__).resolve().parent.parent /
+                  "catreview" / "static" / "assignments.js"), encoding="utf-8").read()
+    ck("a delegated-work note is escaped before it reaches innerHTML",
+       "CR.esc(a.note)" in js and "a.note +" not in js)
+
+    forged = "s1." + authmod._b64(b'{"uid":1,"role":"owner"}') + ".AAAA"
+    fcl = gapp.test_client()
+    fcl.set_cookie("catdash_session", forged)
+    ck("a forged session cookie is not accepted",
+       fcl.get("/review").status_code in (302, 303))
+
+    # ---- nothing written into the dogs repo ----
+    dogs = Path("<path-to-dog-project>")
+    if dogs.exists():
+        newest = max((p.stat().st_mtime for p in (dogs / "tools" / "dashboard").glob("*")),
+                     default=0)
+        ck("dogs dashboard dir untouched by this run", newest < time.time() - 300,
+           "newest mtime %.0f s ago" % (time.time() - newest))
+
+    # ---- optional live bind ----
+    if bind_port:
+        import socket
+        import threading
+        from werkzeug.serving import make_server
+        srv = make_server("127.0.0.1", bind_port, app, threaded=True)
+        th = threading.Thread(target=srv.serve_forever, daemon=True); th.start()
+        time.sleep(0.6)
+        try:
+            import urllib.request
+            with urllib.request.urlopen("http://127.0.0.1:%d/healthz" % bind_port, timeout=5) as fh:
+                body = json.loads(fh.read())
+            ck("live server binds port %d" % bind_port, body.get("ok") is True, body)
+        finally:
+            srv.shutdown()
+        s = socket.socket()
+        s.settimeout(1.0)
+        collide = s.connect_ex(("127.0.0.1", DOGS_DASHBOARD_PORT)) == 0
+        s.close()
+        ck("chosen port != dogs port (dogs listening=%s)" % collide,
+           bind_port != DOGS_DASHBOARD_PORT)
+
+    n_fail = sum(1 for _, ok, _ in CHECKS if not ok)
+    print("\n%d checks, %d failed" % (len(CHECKS), n_fail))
+    summary = {"root": str(root), "n_checks": len(CHECKS), "n_failed": n_fail,
+               "failed": [c for c, ok, d in CHECKS if not ok],
+               "export_report": report}
+    Path(root, "selftest_report.json").write_text(json.dumps(summary, indent=2, default=str))
+    print("report: %s" % Path(root, "selftest_report.json"))
+    if tmp and not keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return n_fail == 0
+
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument("--root", default=None)
+    p.add_argument("--keep", action="store_true")
+    p.add_argument("--bind-port", type=int, default=None)
+    a = p.parse_args()
+    sys.exit(0 if run(a.root, a.keep, a.bind_port) else 1)

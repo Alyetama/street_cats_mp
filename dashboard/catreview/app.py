@@ -1,0 +1,679 @@
+"""Flask application — standalone cat review dashboard.
+
+Nothing is imported from, shared with, or written into the street_dogs_mp
+dashboard: separate package, separate SQLite file, separate port (8611 vs
+the dogs dashboard's 8050), separate asset cache.
+"""
+import json
+import os
+import time
+
+from flask import (Flask, Response, abort, jsonify, render_template, request,
+                   send_file)
+
+from . import SCHEMA_VERSION, __version__
+from .config import DOGS_DASHBOARD_PORT, Config
+from .contract import (BOX_LABEL_VOCAB, LABEL_VOCAB, TASK_TYPES,
+                       derive_frame_label)
+from .accounts import Accounts
+from .db import LabelStore
+from .export import export_all
+from .imaging import CROP_PAD_FRAC, Renderer, probe_size
+from .queues import load_into
+from . import auth as authmod
+
+# Advisory automated fields. Shown to the reviewer as context, NEVER used to
+# pre-fill or pre-select a human label — the paper reports human-vs-automated
+# agreement and a pre-filled control would destroy that comparison.
+ADVISORY_FIELDS = ("siglip_cat", "siglip_top1", "siglip_top1_p", "llm_verdict",
+                   "llm_conf", "priority", "source_pool", "box_px")
+
+
+def create_app(cfg=None, annotator="anon", require_login=True):
+    cfg = cfg or Config()
+    cfg.ensure_dirs()
+    app = Flask(__name__, template_folder="templates", static_folder="static")
+    app.config["CATDASH"] = cfg
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    rend = Renderer(cfg)
+    app.config["STORE"] = store
+    app.config["RENDERER"] = rend
+    app.config["DEFAULT_ANNOTATOR"] = annotator
+    app.config["REQUIRE_LOGIN"] = bool(require_login)
+    # `require_login=False` exists for the selftest's business-logic checks,
+    # which have their own dedicated coverage of the gate. Serving always
+    # turns it on.
+    accounts = Accounts(cfg.accounts_db) if require_login else None
+    app.config["ACCOUNTS"] = accounts
+
+    def _int(value, default, lo=None, hi=None):
+        """A query parameter is whatever the caller typed. int('abc') raised
+        straight out of the view and became a 500 with a traceback."""
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            return default
+        if lo is not None:
+            n = max(lo, n)
+        if hi is not None:
+            n = min(hi, n)
+        return n
+
+    def _id_list(value, field="cand_ids"):
+        """A list of candidate ids, or a 400.
+
+        A bare string used to be accepted and iterated character by character,
+        so {"cand_ids": "x"} quietly deferred a candidate called 'x'.
+        """
+        if value is None:
+            return []
+        if isinstance(value, str) or not isinstance(value, (list, tuple)):
+            abort(400, "%s must be a list of candidate ids" % field)
+        return [c for c in value if isinstance(c, str) and c]
+
+    @app.teardown_appcontext
+    def _release_db(_exc=None):
+        # the dev server is a thread per request; without this each one leaks
+        # its SQLite handle and the WAL descriptor alongside it
+        store.close_local()
+
+    @app.context_processor
+    def _identity():
+        # Every page needs to know who the server will attribute a label to,
+        # or the browser writes under one name and reads back under another.
+        u = authmod.current_user() if app.config["REQUIRE_LOGIN"] else None
+        return {"default_annotator": u["username"] if u
+                                     else app.config["DEFAULT_ANNOTATOR"],
+                "require_login": app.config["REQUIRE_LOGIN"]}
+
+    def who():
+        """Whose work this is.
+
+        With the gate on, that is the signed-in account and nothing else: a
+        label's `annotator` is provenance, and letting the browser name itself
+        would make it a claim rather than a fact. The free-text box only
+        applies when the dashboard is running without accounts.
+        """
+        if app.config["REQUIRE_LOGIN"]:
+            u = authmod.current_user()
+            if u:
+                return u["username"]
+        a = request.args.get("annotator")
+        if not a:
+            body = request.get_json(silent=True) or {}
+            a = body.get("annotator")
+        return a or app.config["DEFAULT_ANNOTATOR"]
+
+    # os.path.exists on the four image drives is a spinning-disk stat(); doing
+    # it per task per batch on every label was a large part of the review lag.
+    # Source frames never vanish mid-session, so the answer is cacheable.
+    _EXISTS = {}
+    _EXISTS_TTL = 600.0
+
+    def _exists(path):
+        if not path:
+            return False
+        hit = _EXISTS.get(path)
+        now = time.time()
+        if hit is not None and now - hit[1] < _EXISTS_TTL:
+            return hit[0]
+        ok = os.path.exists(path)
+        if len(_EXISTS) > 60000:
+            _EXISTS.clear()
+        _EXISTS[path] = (ok, now)
+        return ok
+
+    def task_payload(t, cheap=False, stat=True):
+        if not t:
+            return None
+        d = {k: t[k] for k in t}
+        d["advisory"] = {k: t.get(k) for k in ADVISORY_FIELDS}
+        d["has_crop_file"] = _exists(t.get("crop_path")) if stat else None
+        d["frame_exists"] = _exists(t.get("frame_path")) if stat else None
+        d["urls"] = {
+            "crop": "/img/crop/%s" % t["cand_id"],
+            "context": "/img/context/%s" % t["cand_id"],
+            "frame": "/img/frame/%s" % t["cand_id"],
+            "frame_full": "/img/frame/%s?full=1" % t["cand_id"],
+        }
+        d["view_maxdim"] = rend.frame_maxdim(t)
+        d["urls"]["thumb"] = "/img/crop/%s?w=%d" % (t["cand_id"], cfg.grid_thumb_px)
+        b = [t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2")]
+        d["det_box"] = None if any(v is None for v in b) else [float(v) for v in b]
+        d["context_pad_frac"] = cfg.context_pad_frac
+        d["crop_pad_frac"] = CROP_PAD_FRAC
+        w, h = t.get("width"), t.get("height")
+        # probe_size reads the JPEG header only, and caches per path+mtime.
+        # Worth it when the queue lacks the dimensions and either we are off the
+        # hot path, or this is a frame_boxes task -- those are annotated in
+        # SOURCE pixels, and a client that does not know the source size falls
+        # back to the downscaled view, silently storing view-pixel boxes.
+        needs_size = (not cheap) or t.get("task_type") == "frame_boxes"
+        if not (w and h) and needs_size and _exists(t.get("frame_path")):
+            w, h = probe_size(t["frame_path"])
+        d["src_width"], d["src_height"] = w, h
+        # explicit: no human label is ever suggested
+        d["human_label"] = None
+        return d
+
+    # ---------------- pages ----------------
+    @app.route("/")
+    def index():
+        return render_template("index.html", cfg=cfg, stats=store.stats(),
+                               queues=store.queues(), version=__version__,
+                               schema_version=SCHEMA_VERSION,
+                               dogs_port=DOGS_DASHBOARD_PORT)
+
+    @app.route("/review")
+    def review():
+        return render_template("review.html", cfg=cfg, vocab=LABEL_VOCAB,
+                               queues=store.queues(), version=__version__)
+
+    @app.route("/frames")
+    def frames():
+        return render_template("frames.html", cfg=cfg, vocab=LABEL_VOCAB,
+                               box_vocab=BOX_LABEL_VOCAB, queues=store.queues(),
+                               version=__version__)
+
+    @app.route("/grid")
+    def grid():
+        return render_template("grid.html", cfg=cfg, vocab=LABEL_VOCAB,
+                               queues=store.queues(), version=__version__)
+
+    @app.route("/annotations")
+    def annotations():
+        return render_template("annotations.html", cfg=cfg, vocab=LABEL_VOCAB,
+                               queues=store.queues(), version=__version__)
+
+    @app.after_request
+    def _no_store(resp):
+        """Pictures may be cached; answers about the state of the review may not.
+
+        Nothing set a cache policy on /api/*, so browsers applied their own
+        heuristic and cached the JSON. A page could then be handed a stale
+        payload -- and, measured here, a browser answered /api/analytics with
+        `200` from cache while the server was **stopped**, which is precisely
+        how a dashboard ends up showing figures that never arrive and a log
+        that swears everything returned 200.
+        """
+        p = request.path
+        if not (p.startswith("/static/") or p.startswith("/img/")):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.route("/favicon.ico")
+    def favicon():
+        # there is no icon: answer the browser's automatic request rather than
+        # writing a 404 into the log on every page load
+        return ("", 204)
+
+    # ---------------- api ----------------
+    @app.route("/healthz")
+    def healthz():
+        return jsonify(ok=True, app="catreview", version=__version__,
+                       schema_version=store.schema_version(), port=cfg.port,
+                       db=str(cfg.db_path))
+
+    @app.route("/api/config")
+    def api_config():
+        d = cfg.as_dict()
+        d.update(image_roots=[str(x) for x in cfg.image_roots],
+                 version=__version__, schema_version=store.schema_version(),
+                 label_vocab=list(LABEL_VOCAB), box_label_vocab=list(BOX_LABEL_VOCAB),
+                 task_types=list(TASK_TYPES), annotator=app.config["DEFAULT_ANNOTATOR"],
+                 dogs_dashboard_port=DOGS_DASHBOARD_PORT)
+        return jsonify(d)
+
+    @app.route("/api/queues")
+    def api_queues():
+        return jsonify(queues=store.queues())
+
+    @app.route("/api/stats")
+    def api_stats():
+        return jsonify(store.stats(request.args.get("queue")))
+
+    @app.route("/api/analytics")
+    def api_analytics():
+        a = store.analytics(queue=request.args.get("queue"),
+                            annotator=who(),
+                            days=_int(request.args.get("days"), 30, lo=1, hi=365),
+                            agreement_for=request.args.get("agreement_for", "all"))
+        a["unreachable_image_roots"] = image_root_report()
+        return jsonify(a)
+
+    def image_root_report():
+        """Queues whose frames sit outside the configured image roots.
+
+        Those tasks answer 403 on every picture, which on its own looks like a
+        broken dashboard rather than a configuration that has not caught up
+        with a new queue. Cheap: one grouped query over distinct directories.
+        """
+        out = []
+        for r in store.frame_path_roots():
+            if cfg.path_allowed(r["example"]):
+                continue
+            out.append({"queue_name": r["queue_name"], "prefix": r["prefix"],
+                        "n_tasks": r["n"], "example": r["example"]})
+        return out
+
+    app.config["IMAGE_ROOT_REPORT"] = image_root_report
+
+    @app.route("/api/image_roots")
+    def api_image_roots():
+        return jsonify(image_roots=[str(p) for p in cfg.image_roots],
+                       unreachable=image_root_report(),
+                       env_var="CATDASH_IMAGE_ROOTS")
+
+    @app.route("/api/crop_window/<cand_id>")
+    def api_crop_window(cand_id):
+        """Where the context view sits in the source frame.
+
+        The crop editor draws its handles on the context image and has to turn
+        them back into source-frame pixels. It gets the arithmetic from here
+        rather than repeating it, so the two can never drift apart.
+        """
+        t = _task_or_404(cand_id)
+        pad = request.args.get("pad", type=float)
+        if request.args.get("surface") == "frame":
+            # editing against the whole image: the window IS the frame
+            W, H = rend._src_size(t)
+            win, src = (0, 0, int(W), int(H)), (int(W), int(H))
+        else:
+            win, src = rend.context_window(t, pad)
+        label = store.get_label(cand_id)
+        saved = None
+        if label and label.get("crop_box"):
+            try:
+                saved = json.loads(label["crop_box"])
+            except (TypeError, ValueError):
+                saved = None
+        b = [t.get("x1"), t.get("y1"), t.get("x2"), t.get("y2")]
+        return jsonify(cand_id=cand_id, window=list(win), src=list(src),
+                       det_box=None if any(v is None for v in b) else [float(v) for v in b],
+                       saved_crop_box=saved,
+                       pad_frac=float(cfg.context_pad_frac if pad is None else pad))
+
+    @app.route("/api/reload", methods=["POST"])
+    def api_reload():
+        body = request.get_json(silent=True) or {}
+        rep = load_into(store, cfg.queue_dir, only=body.get("queue"))
+        return jsonify(loaded=rep, queues=store.queues())
+
+    def _batch(queue, task_type, source_pool, annotator, n, exclude=None,
+               include_skipped=False, lease_head=True, lease_all=False,
+               thumbs=False):
+        # grid triage shows neither has_crop_file nor frame_exists, and those
+        # two fields are a stat() each on a spinning image drive -- 120 of them
+        # for a sixty-tile page, none of which is displayed
+        stat = not thumbs
+        # Claiming takes the lease inside the same transaction as the select.
+        # Two statements meant several reviewers asking at the same moment all
+        # read the same unleased rows and were all handed them.
+        ts = store.claim_tasks(annotator, lease=bool(lease_all or lease_head),
+                               lease_n=None if lease_all else 1, queue=queue,
+                               task_type=task_type, source_pool=source_pool,
+                               limit=n, exclude=exclude,
+                               include_skipped=include_skipped)
+        if ts:
+            if thumbs:
+                rend.prefetch(ts, crop_size=cfg.grid_thumb_px, context=False)
+            else:
+                rend.prefetch(ts[1:])
+        return [task_payload(t, cheap=True, stat=stat) for t in ts]
+
+    @app.route("/api/next")
+    def api_next():
+        n = _int(request.args.get("n"), 1, lo=1, hi=200)
+        a = who()
+        q = request.args.get("queue")
+        ex = [c for c in (request.args.get("exclude") or "").split(",") if c]
+        tasks = _batch(q, request.args.get("task_type"),
+                       request.args.get("source_pool"), a, n, exclude=ex,
+                       include_skipped=request.args.get("include_skipped") in ("1", "true"),
+                       lease_all=request.args.get("lease_all") in ("1", "true"),
+                       thumbs=request.args.get("thumbs") in ("1", "true"))
+        # full stats only when asked: the five aggregates are the slow part
+        # same scope as the counts every later request returns, or the review
+        # page's denominator changes the moment the first label is written
+        tt = request.args.get("task_type")
+        st = (store.stats(q, tt) if request.args.get("full_stats") in ("1", "true")
+              else store.counts(q, tt, a))
+        return jsonify(tasks=tasks, stats=st)
+
+    @app.route("/api/task/<cand_id>")
+    def api_task(cand_id):
+        t = store.get_task(cand_id)
+        if not t:
+            abort(404)
+        p = task_payload(t)
+        p["existing_label"] = store.get_label(cand_id)
+        return jsonify(task=p)
+
+    @app.route("/api/label", methods=["POST"])
+    def api_label():
+        b = request.get_json(force=True, silent=True)
+        if not isinstance(b, dict):
+            return jsonify(ok=False, error="a JSON object is required"), 400
+        task = store.get_task(b.get("cand_id", ""))
+        try:
+            label = b.get("label")
+            if task and task["task_type"] == "frame_boxes":
+                # Derived server-side so `label` can never disagree with the
+                # boxes. Inside the guard: a box without a label used to raise
+                # a KeyError out here, past the clean 400 that validate() would
+                # have produced.
+                if not isinstance(b.get("boxes") or [], list):
+                    return jsonify(ok=False, error="boxes must be a list"), 400
+                for box in (b.get("boxes") or []):
+                    if not isinstance(box, dict) or "label" not in box:
+                        return jsonify(ok=False,
+                                       error="every box needs x1, y1, x2, y2 and label"), 400
+                label = derive_frame_label(b.get("boxes") or [], label)
+            rec = store.put_label(
+                cand_id=b["cand_id"], label=label,
+                annotator=who(),
+                boxes=b.get("boxes"), duration_ms=b.get("duration_ms"),
+                view_used=b.get("view_used"), note=b.get("note"),
+                crop_box=b.get("crop_box"))
+        except (ValueError, KeyError, OverflowError, TypeError) as e:
+            return jsonify(ok=False, error=str(e)), 400
+        # The client advances optimistically and holds its own buffer, so it
+        # asks for a refill only when running low, and tells us what it already
+        # holds so we never hand back a row it is currently showing.
+        want = _int(b.get("refill"), 0, lo=0, hi=BATCH_MAX)
+        ex = _id_list(b.get("exclude"), "exclude")
+        nxt = _batch(b.get("queue"), b.get("task_type"), b.get("source_pool"),
+                     rec["annotator"], want, exclude=ex) if want > 0 else []
+        return jsonify(ok=True, saved=rec, tasks=nxt,
+                       stats=store.counts(b.get("queue"), b.get("task_type"),
+                                          rec["annotator"]))
+
+    # ---------------- bulk review (grid triage) ----------------
+    # Grid triage is a throughput tool for a pool of 16k candidates: a page of
+    # crops, sweep-select, one keystroke for the lot. Two properties are not
+    # negotiable and are enforced here rather than in the browser.
+    #
+    #  1. Every row still gets its own transaction and its own fsynced journal
+    #     line. `put_label` is called once per item, exactly as a single
+    #     decision is, so a 48-item sweep is 48 durable writes and a failure
+    #     part-way through loses nothing that was already accepted.
+    #  2. Every row is stamped `view_used='grid'` with the batch size in its
+    #     note. A 48-at-once sweep is not the same evidence as a considered
+    #     single-crop judgement, and the analysis has to be able to tell them
+    #     apart. The grid page shows no automated evidence at all, so a sweep
+    #     can never become the machine's verdict with a human rubber stamp.
+    BATCH_MAX = 200
+
+    @app.route("/api/label_batch", methods=["POST"])
+    def api_label_batch():
+        b = request.get_json(force=True, silent=True)
+        if not isinstance(b, dict):
+            return jsonify(ok=False, error="a JSON object is required"), 400
+        items = b.get("items")
+        if not isinstance(items, list) or not items:
+            return jsonify(ok=False, error="items must be a non-empty list"), 400
+        if len(items) > BATCH_MAX:
+            return jsonify(ok=False, error="at most %d items per batch" % BATCH_MAX), 400
+        if not all(isinstance(it, dict) for it in items):
+            return jsonify(ok=False,
+                           error="every item must be an object with cand_id and label"), 400
+        a = who()
+        note = b.get("note") or ("grid triage, batch of %d" % len(items))
+        saved, failed = [], []
+        for it in items:
+            try:
+                rec = store.put_label(
+                    cand_id=it["cand_id"], label=it.get("label") or b.get("label"),
+                    annotator=a, view_used=b.get("view_used") or "grid",
+                    # deliberately no duration_ms: the time a sweep took is not
+                    # the time any one of its candidates was considered for
+                    duration_ms=None, note=note)
+                saved.append({"cand_id": rec["cand_id"], "label": rec["label"]})
+            except (ValueError, KeyError) as e:
+                failed.append({"cand_id": it.get("cand_id"), "error": str(e)})
+        want = _int(b.get("refill"), 0, lo=0, hi=BATCH_MAX)
+        nxt = _batch(b.get("queue"), b.get("task_type"), b.get("source_pool"), a, want,
+                     exclude=_id_list(b.get("exclude"), "exclude"), lease_all=True,
+                     thumbs=True) if want > 0 else []
+        return jsonify(ok=not failed, saved=saved, failed=failed, tasks=nxt,
+                       stats=store.counts(b.get("queue"), b.get("task_type"), a))
+
+    @app.route("/api/undo_batch", methods=["POST"])
+    def api_undo_batch():
+        """Withdraw exactly the rows a sweep wrote, by id.
+
+        Not `undo_last` repeated: that walks back by timestamp and a bulk write
+        shares one second with everything else in it, so it could take rows
+        from a neighbouring batch. Each withdrawal is the audited delete path.
+        """
+        b = request.get_json(silent=True) or {}
+        ids = _id_list(b.get("cand_ids"))[:BATCH_MAX]
+        a = who()
+        # same rule as a single withdrawal: a sweep may only take back its own
+        refused = []
+        keep = []
+        for c in ids:
+            prev = store.get_label(c)
+            if prev is None:
+                continue
+            if (app.config["REQUIRE_LOGIN"] and not authmod.is_admin()
+                    and prev.get("annotator") != a):
+                refused.append(c)
+            else:
+                keep.append(c)
+        if refused:
+            return jsonify(ok=False, refused=refused,
+                           error="%d of those annotations belong to somebody else"
+                                 % len(refused)), 403
+        removed = [c for c in keep if store.delete_label(c, annotator=a) is not None]
+        return jsonify(ok=True, removed=removed,
+                       stats=store.counts(b.get("queue"), b.get("task_type"), a))
+
+    @app.route("/api/skip", methods=["POST"])
+    def api_skip():
+        """Persist a deferral.
+
+        Previously skip existed only in the browser: the item stayed unlabelled
+        with the highest priority, so the next server round-trip returned it
+        immediately and the reviewer saw the same picture again.
+        """
+        b = request.get_json(silent=True) or {}
+        cands = _id_list(b.get("cand_ids"))
+        if not cands and isinstance(b.get("cand_id"), str) and b["cand_id"]:
+            cands = [b["cand_id"]]
+        if not cands:
+            return jsonify(ok=False, error="cand_id or cand_ids required"), 400
+        if len(cands) > BATCH_MAX:
+            return jsonify(ok=False, error="at most %d deferrals at once" % BATCH_MAX), 400
+        a = who()
+        for c in cands:
+            store.skip(c, a)
+        want = _int(b.get("refill"), 0, lo=0, hi=BATCH_MAX)
+        ex = _id_list(b.get("exclude"), "exclude")
+        nxt = _batch(b.get("queue"), b.get("task_type"), b.get("source_pool"),
+                     a, want, exclude=ex,
+                     lease_all=bool(b.get("lease_all")),
+                     thumbs=bool(b.get("lease_all"))) if want > 0 else []
+        return jsonify(ok=True, skipped=cands[0], skipped_ids=cands, tasks=nxt,
+                       stats=store.counts(b.get("queue"), b.get("task_type"), a))
+
+    @app.route("/api/release", methods=["POST"])
+    def api_release():
+        """Give back a page of leases -- sent when a grid page is closed."""
+        b = request.get_json(silent=True) or {}
+        a = who()
+        n = store.release_many(_id_list(b.get("cand_ids"))[:BATCH_MAX], a)
+        return jsonify(ok=True, released=n)
+
+    @app.route("/api/unskip", methods=["POST"])
+    def api_unskip():
+        b = request.get_json(silent=True) or {}
+        a = who()
+        store.unskip(a, b.get("cand_id"))
+        return jsonify(ok=True, n_skipped=store.n_skipped(a))
+
+    @app.route("/api/labels")
+    def api_labels():
+        # "mine" is the signed-in account; "all" is the only other option
+        a = request.args.get("annotator")
+        if a is None or (app.config["REQUIRE_LOGIN"] and a != "all"):
+            a = who()
+        res = store.list_labels(annotator=a, label=request.args.get("label"),
+                                queue=request.args.get("queue"),
+                                task_type=request.args.get("task_type"),
+                                limit=_int(request.args.get("limit"), 100, lo=1, hi=500),
+                                offset=_int(request.args.get("offset"), 0, lo=0),
+                                order=request.args.get("order", "recent"))
+        for r in res["labels"]:
+            # a corrected crop is shown as the reviewer corrected it, not as
+            # the detector cut it
+            cb = None
+            if r.get("crop_box"):
+                try:
+                    cb = json.loads(r["crop_box"])
+                except (TypeError, ValueError):
+                    cb = None
+            r["crop_box"] = cb
+            q = ("?box=%d,%d,%d,%d" % (cb["x1"], cb["y1"], cb["x2"], cb["y2"])) if cb else ""
+            r["urls"] = {"crop": "/img/crop/%s%s" % (r["cand_id"], q),
+                         "context": "/img/context/%s" % r["cand_id"],
+                         "frame": "/img/frame/%s" % r["cand_id"],
+                         "frame_full": "/img/frame/%s?full=1" % r["cand_id"]}
+        res["agreement"] = store.label_agreement(a)
+        res["stats"] = store.stats(request.args.get("queue"))
+        return jsonify(res)
+
+    def _may_withdraw(cand_id):
+        """A label belongs to whoever made it.
+
+        Withdrawal destroys somebody's judgement, and it was reachable by
+        candidate id alone: any signed-in reviewer could delete any other
+        reviewer's annotation just by naming it. Only its author, or an
+        administrator, may take it back.
+        """
+        prev = store.get_label(cand_id)
+        if prev is None:
+            return None, (jsonify(ok=False, error="no label on %s" % cand_id), 404)
+        if app.config["REQUIRE_LOGIN"] and not authmod.is_admin():
+            if prev.get("annotator") != who():
+                return None, (jsonify(
+                    ok=False,
+                    error="that annotation belongs to %s" % prev.get("annotator")), 403)
+        return prev, None
+
+    @app.route("/api/label/<cand_id>", methods=["DELETE"])
+    def api_label_delete(cand_id):
+        _, refusal = _may_withdraw(cand_id)
+        if refusal:
+            return refusal
+        prev = store.delete_label(cand_id, annotator=who())
+        if prev is None:
+            return jsonify(ok=False, error="no label on %s" % cand_id), 404
+        return jsonify(ok=True, removed=cand_id,
+                       stats=store.counts(request.args.get("queue"), None, who()))
+
+    @app.route("/api/undo", methods=["POST"])
+    def api_undo():
+        b = request.get_json(silent=True) or {}
+        a = who()
+        # scoped to the page the reviewer is on: `z` in crop review must not
+        # reach back to a frame annotation made earlier in the session
+        cand = store.undo_last(a, queue=b.get("queue"), task_type=b.get("task_type"))
+        if not cand:
+            return jsonify(ok=False, error="nothing to undo"), 404
+        return jsonify(ok=True, cand_id=cand["cand_id"], saved_label=cand["label"],
+                       task=task_payload(store.get_task(cand["cand_id"])),
+                       stats=store.counts(b.get("queue"), b.get("task_type"), a))
+
+    @app.route("/api/export", methods=["POST"])
+    def api_export():
+        b = request.get_json(silent=True) or {}
+        if not isinstance(b, dict):
+            return jsonify(ok=False, error="a JSON object is required"), 400
+        try:
+            val_frac = float(b.get("val_frac", 0.2))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="val_frac must be a number between 0 and 1"), 400
+        if not (0.0 <= val_frac <= 1.0):
+            return jsonify(ok=False, error="val_frac must be between 0 and 1"), 400
+        date = b.get("date")
+        if date is not None and not (isinstance(date, str) and date.isdigit() and len(date) == 8):
+            return jsonify(ok=False, error="date must be YYYYMMDD"), 400
+        rep = export_all(store, cfg, date=date, val_frac=val_frac,
+                         queue=b.get("queue"), copy_images=bool(b.get("copy_images")))
+        return jsonify(rep)
+
+    # ---------------- images ----------------
+    def _serve(path, max_age=86400):
+        r = send_file(str(path), mimetype="image/jpeg", conditional=True)
+        r.headers["Cache-Control"] = "private, max-age=%d" % max_age
+        return r
+
+    def _task_or_404(cand_id):
+        t = store.get_task(cand_id)
+        if not t:
+            abort(404)
+        if not cfg.path_allowed(t["frame_path"]):
+            abort(403, "frame_path outside configured image roots")
+        return t
+
+    def _query_box(t):
+        """?box=x1,y1,x2,y2 -- a reviewer-corrected crop, validated as a label
+        would be, so a hand-typed URL cannot read outside the frame."""
+        raw = request.args.get("box")
+        if not raw:
+            return None
+        parts = raw.split(",")
+        if len(parts) != 4:
+            abort(400, "box must be x1,y1,x2,y2 in source-frame pixels")
+        try:
+            cb = store.validate_crop_box([float(v) for v in parts], t)
+        except (ValueError, OverflowError) as e:
+            abort(400, str(e))
+        return [cb["x1"], cb["y1"], cb["x2"], cb["y2"]]
+
+    @app.route("/img/crop/<cand_id>")
+    def img_crop(cand_id):
+        t = _task_or_404(cand_id)
+        try:
+            # /img/context and /img/frame already parse ?w= as an int; this one
+            # passed the raw string through to int() inside the renderer
+            return _serve(rend.crop(t, _int(request.args.get("w"), cfg.crop_view_px,
+                                            lo=16, hi=8192),
+                                    box=_query_box(t)))
+        except FileNotFoundError:
+            abort(404, "source image not on disk")
+
+    @app.route("/img/context/<cand_id>")
+    def img_context(cand_id):
+        t = _task_or_404(cand_id)
+        draw = request.args.get("box", "1") not in ("0", "false", "no")
+        try:
+            return _serve(rend.context(t, pad_frac=request.args.get("pad", type=float),
+                                       maxdim=request.args.get("w", 1400, type=int),
+                                       draw_box=draw))
+        except FileNotFoundError:
+            abort(404, "source image not on disk")
+
+    @app.route("/img/frame/<cand_id>")
+    def img_frame(cand_id):
+        t = _task_or_404(cand_id)
+        # Full resolution ONLY on explicit demand: panos run to 11000x5500.
+        if request.args.get("full") in ("1", "true", "yes"):
+            if not os.path.exists(t["frame_path"]):
+                abort(404, "source image not on disk")
+            return _serve(t["frame_path"])
+        draw = request.args.get("box", "1") not in ("0", "false", "no")
+        try:
+            return _serve(rend.frame(t, maxdim=request.args.get("w", type=int), draw_box=draw))
+        except FileNotFoundError:
+            abort(404, "source image not on disk")
+
+    @app.errorhandler(500)
+    def _err(e):  # pragma: no cover
+        return jsonify(ok=False, error=str(e)), 500
+
+    if accounts is not None:
+        authmod.install(app, cfg, accounts, labels=store)
+
+    return app

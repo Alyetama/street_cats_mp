@@ -1,0 +1,74 @@
+{% extends "base.html" %}{% block title %}catreview · my annotations{% endblock %}
+{% block body %}
+<h1>My annotations</h1>
+<p class="sub">What you decided, how fast, and where you disagreed with the automated screen.
+  <b>Relabel</b> writes a correction and is recorded as one in the audit trail;
+  <b>withdraw</b> removes the label and returns the candidate to the queue.</p>
+
+<div class="review">
+  <section class="stage" style="gap:14px">
+    <div class="filters">
+      <label class="field micro">label
+        <select id="f-label">
+          <option value="all">all</option>
+          {% for v in vocab %}<option value="{{ v }}">{{ v }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="field micro">queue
+        <select id="f-queue">
+          <option value="all">all</option>
+          {% for q in queues %}<option value="{{ q.queue_name }}">{{ q.queue_name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="field micro">task
+        <select id="f-type">
+          <option value="all">all</option>
+          <option value="crop_label">crop_label</option>
+          <option value="frame_boxes">frame_boxes</option>
+        </select>
+      </label>
+      <label class="field micro">order
+        <select id="f-order">
+          <option value="recent">newest first</option>
+          <option value="oldest">oldest first</option>
+          <option value="priority">queue priority</option>
+          <option value="duration">slowest decision</option>
+        </select>
+      </label>
+      <label class="field micro"><input type="checkbox" id="f-mine" checked> only mine</label>
+      <span class="grow"></span>
+      <span id="an-count" class="readout"></span>
+    </div>
+
+    <div id="an-grid"></div>
+
+    <div class="toolrow">
+      <button class="btn" id="an-prev">&larr; Newer</button>
+      <button class="btn" id="an-next">Older &rarr;</button>
+      <span id="an-page" class="readout"></span>
+    </div>
+  </section>
+
+  <aside class="rail">
+    <div class="panel">
+      <div class="sh">on this page</div>
+      <div id="an-mix"></div>
+    </div>
+    <div class="panel advisory">
+      <div class="sh">human vs automated <span class="tag">advisory</span></div>
+      <p class="note">Counts over your <code>crop_label</code> decisions. Storing the two apart is
+        what makes this comparison meaningful.</p>
+      <dl id="an-agree" class="kv"></dl>
+      <div id="an-conf" style="margin-top:12px"></div>
+    </div>
+    <div class="panel">
+      <div class="sh">queue progress</div>
+      <dl id="an-stats" class="kv"></dl>
+    </div>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/charts.js"></script>
+<script src="/static/annotations.js"></script>
+{% endblock %}

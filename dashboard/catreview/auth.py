@@ -1,0 +1,610 @@
+"""Sessions, the sign-in gate, and the account pages.
+
+A session is a signed cookie, not a server-side table: the payload is JSON,
+base64url-encoded, with an HMAC over the encoded bytes.
+
+    s1.<base64url(json payload)>.<base64url(hmac)>
+
+THE SIGNATURE COVERS THE ENCODED PAYLOAD, NOT A JOINED STRING OF FIELDS. The
+obvious version -- sign "id|name|role|exp" -- is forgeable by anyone whose
+username may contain the delimiter: sign in as `bob|admin` and the verifier
+splits your name into a role. Here the fields are JSON inside base64url, whose
+alphabet contains neither the '.' that separates the three parts nor anything
+else the parser looks at, so no field value can end its own field.
+
+The payload is signed, not encrypted. Whoever holds the cookie can read their
+own id, name and role out of it, which they already knew.
+
+EXPIRY IS READ OUT OF THE SIGNED PAYLOAD. The cookie also carries Max-Age, but
+that is a request the browser is free to ignore, and a stored cookie replayed
+next year arrives looking exactly like a fresh one. The signed `exp` is the one
+the server cannot be lied to about.
+
+Every session carries the account's `session_epoch`. Changing a password or
+disabling an account bumps it, which invalidates every cookie already issued
+for that account without keeping a revocation list.
+
+Nothing here is imported from the street_dogs_mp repository.
+"""
+import base64
+import binascii
+import functools
+import hmac
+import hashlib
+import json
+import os
+import secrets
+import time
+
+from flask import (abort, g, jsonify, make_response, redirect, render_template,
+                   request, url_for)
+
+from . import accounts as acct
+
+COOKIE = "catdash_session"
+SESSION_VERSION = "s1"
+SIGN_LABEL = b"catreview-session-v1"
+CSRF_LABEL = b"catreview-csrf-v1"
+KEY_NAME = "session.key"
+
+SESSION_TTL_DEFAULT = 7 * 24 * 3600
+ENV_SECRET = "CATDASH_SECRET"
+ENV_SESSION_HOURS = "CATDASH_SESSION_HOURS"
+SECRET_MIN = 16
+MAX_COOKIE = 4096
+
+CSRF_HEADER = "X-CSRF-Token"
+CSRF_FIELD = "csrf"
+
+# Paths reachable without a session. Everything else needs one.
+PUBLIC_PREFIXES = ("/static/",)
+PUBLIC_PATHS = frozenset({"/login", "/logout", "/healthz", "/invite",
+                          # empty, and the browser asks for it before signing in
+                          "/favicon.ico"})
+
+_keys = {}
+
+
+# ── the signing key ───────────────────────────────────────────────────────
+def secret(key_path):
+    """The HMAC key: from the environment if set, else a 0600 file on disk.
+
+    Generated on first use rather than shipped, because a signing key checked
+    into a repository signs everybody's sessions everywhere.
+    """
+    env = os.environ.get(ENV_SECRET, "")
+    if env:
+        if len(env) < SECRET_MIN:
+            raise RuntimeError("%s is shorter than %d characters"
+                               % (ENV_SECRET, SECRET_MIN))
+        return hashlib.sha256(env.encode("utf-8")).digest()
+    key = _keys.get(str(key_path))
+    if key is None:
+        key = _read_or_make_key(key_path)
+        _keys[str(key_path)] = key
+    return key
+
+
+def _read_or_make_key(path):
+    path = str(path)
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    if os.path.exists(path):
+        with open(path, "rb") as fh:
+            raw = fh.read().strip()
+        if len(raw) >= 32:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return raw
+    raw = secrets.token_bytes(32)
+    # exclusive create at 0600: never a moment where the key is world-readable
+    tmp = path + ".new%d" % os.getpid()
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, raw)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+    return raw
+
+
+def _mac(label, msg, key_path):
+    """A subkey per purpose, so a session signature is not a CSRF token."""
+    sub = hmac.new(secret(key_path), label, hashlib.sha256).digest()
+    return hmac.new(sub, msg, hashlib.sha256).digest()
+
+
+def _b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def session_ttl():
+    raw = os.environ.get(ENV_SESSION_HOURS, "")
+    try:
+        hours = float(raw)
+    except (TypeError, ValueError):
+        return SESSION_TTL_DEFAULT
+    return max(300, min(int(hours * 3600), 90 * 24 * 3600))
+
+
+# ── mint / read ───────────────────────────────────────────────────────────
+def mint(user, key_path, now=None, ttl=None):
+    ts = int(time.time() if now is None else now)
+    ttl = int(session_ttl() if ttl is None else ttl)
+    payload = {
+        "uid": int(user["id"]),
+        "name": str(user["username"]),
+        "role": str(user["role"]),
+        "epoch": int(user["session_epoch"]),
+        "iat": ts,
+        "exp": ts + ttl,
+        # makes two sessions for one account in one second different tokens,
+        # and gives the CSRF token something session-specific to hang off
+        "nonce": _b64(secrets.token_bytes(12)),
+    }
+    body = SESSION_VERSION + "." + _b64(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return body + "." + _b64(_mac(SIGN_LABEL, body.encode("ascii"), key_path)), ttl
+
+
+def read_session(value, key_path, now=None):
+    """The payload of a cookie this server signed and that has not expired.
+
+    None for anything else, with no distinction between a forged signature, a
+    truncated cookie and a stale one: they are all "sign in again", and the
+    only party who benefits from telling them apart is the one holding a
+    cookie they made up.
+    """
+    ts = int(time.time() if now is None else now)
+    if not value or len(value) > MAX_COOKIE:
+        return None
+    parts = value.split(".")
+    if len(parts) != 3 or parts[0] != SESSION_VERSION:
+        return None
+    body = parts[0] + "." + parts[1]
+    try:
+        given = _unb64(parts[2])
+    except (binascii.Error, ValueError):
+        return None
+    want = _mac(SIGN_LABEL, body.encode("ascii"), key_path)
+    # compare_digest, not ==: a byte-at-a-time comparison leaks how much of a
+    # forged signature was right, and that is the value an attacker retries
+    if not hmac.compare_digest(given, want):
+        return None
+    try:
+        payload = json.loads(_unb64(parts[1]).decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        if int(payload["exp"]) <= ts or int(payload["iat"]) > ts + 300:
+            # a token issued in the future is a clock that moved; honouring it
+            # would let one stand for its lifetime plus the drift
+            return None
+        int(payload["uid"]), int(payload["epoch"])
+        str(payload["nonce"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return payload
+
+
+def resolve(value, key_path, store, now=None):
+    """The account behind a cookie, checked against the database."""
+    payload = read_session(value, key_path, now=now)
+    if not payload:
+        return None, None
+    user = store.by_id(int(payload["uid"]))
+    if not user or not user["active"]:
+        return None, None
+    # the epoch is what makes "log everyone out" possible without a table of
+    # revoked cookies: bump it and every token already issued stops matching
+    if int(user["session_epoch"]) != int(payload["epoch"]):
+        return None, None
+    return user, payload
+
+
+# ── CSRF ──────────────────────────────────────────────────────────────────
+def csrf_for(payload, key_path):
+    if not payload:
+        return ""
+    msg = ("%s|%s" % (payload["uid"], payload["nonce"])).encode("utf-8")
+    return _b64(_mac(CSRF_LABEL, msg, key_path))
+
+
+def csrf_ok(payload, given, key_path):
+    if not payload or not given:
+        return False
+    return hmac.compare_digest(str(given), csrf_for(payload, key_path))
+
+
+# ── cookie ────────────────────────────────────────────────────────────────
+def over_https():
+    if request.is_secure:
+        return True
+    proto = request.headers.get("X-Forwarded-Proto", "")
+    return proto.split(",")[0].strip().lower() == "https"
+
+
+def _set_cookie(resp, value, max_age):
+    resp.set_cookie(COOKIE, value, max_age=max_age, httponly=True,
+                    samesite="Lax", secure=over_https(), path="/")
+    return resp
+
+
+def _clear_cookie(resp):
+    resp.set_cookie(COOKIE, "", max_age=0, httponly=True, samesite="Lax",
+                    secure=over_https(), path="/")
+    return resp
+
+
+def client_source():
+    """What login throttling counts against. The peer, not a header.
+
+    X-Forwarded-For is attacker-controlled unless a proxy you trust rewrote
+    it, and counting failures against a header lets one client look like a
+    million.
+    """
+    return request.remote_addr or "unknown"
+
+
+# ── helpers used by the app ───────────────────────────────────────────────
+def current_user():
+    return getattr(g, "user", None)
+
+def is_admin(user=None):
+    u = user or current_user()
+    return bool(u) and u["role"] in ("owner", "admin")
+
+
+def require_admin(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        if not is_admin():
+            if _wants_json():
+                return jsonify(ok=False, error="administrators only"), 403
+            abort(403)
+        return fn(*a, **kw)
+    return wrapper
+
+
+def _wants_json():
+    p = request.path
+    if p.startswith("/api/") or p.startswith("/img/") or p == "/healthz":
+        return True
+    return request.accept_mimetypes.best == "application/json"
+
+
+def _is_public(path):
+    if path in PUBLIC_PATHS:
+        return True
+    if path.startswith("/invite/"):
+        return True
+    return any(path.startswith(pre) for pre in PUBLIC_PREFIXES)
+
+
+# ── installation ──────────────────────────────────────────────────────────
+def install(app, cfg, store, labels=None):
+    """Wire the gate, the account pages and delegation onto a Flask app.
+
+    `labels` is the LabelStore: a delegated target lives in the accounts
+    database and the work counted against it lives in the annotation database,
+    so progress is joined here rather than in either store.
+    """
+    key_path = cfg.session_key_path
+
+    def with_progress(rows):
+        out = []
+        for a in rows:
+            d = dict(a)
+            d["done"] = (labels.count_since(a["username"], a["surface"], a["start_at"])
+                         if labels else 0)
+            d["pct"] = min(100.0, 100.0 * d["done"] / a["target"]) if a["target"] else 0.0
+            d["remaining"] = max(0, a["target"] - d["done"])
+            if d["state"] == "open" and d["remaining"] == 0:
+                d["state"] = "met"
+            out.append(d)
+        return out
+
+    app.config["ASSIGNMENTS_WITH_PROGRESS"] = with_progress
+
+    @app.template_filter("ts")
+    def _ts(value):
+        if not value:
+            return ""
+        return time.strftime("%Y-%m-%d %H:%M", time.gmtime(int(value)))
+
+    @app.before_request
+    def _gate():
+        g.user = None
+        g.session = None
+        g.csrf = ""
+        raw = request.cookies.get(COOKIE, "")
+        if raw:
+            user, payload = resolve(raw, key_path, store)
+            if user:
+                g.user, g.session = user, payload
+                g.csrf = csrf_for(payload, key_path)
+                store.touch_seen(user["id"])
+
+        if _is_public(request.path):
+            return None
+
+        if g.user is None:
+            if _wants_json():
+                return jsonify(ok=False, error="sign in required",
+                               login=url_for("login")), 401
+            return redirect(url_for("login", next=request.full_path
+                                    if request.query_string else request.path))
+
+        # Anything that changes state has to prove it was sent by our own page.
+        # The cookie is SameSite=Lax, which already blocks cross-site form
+        # posts; this is the second lock, and it is the one that survives a
+        # browser that gets Lax wrong.
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            given = request.headers.get(CSRF_HEADER) or request.form.get(CSRF_FIELD)
+            if not given:
+                body = request.get_json(silent=True)
+                if isinstance(body, dict):
+                    given = body.get(CSRF_FIELD)
+            if not csrf_ok(g.session, given, key_path):
+                if _wants_json():
+                    return jsonify(ok=False, error="stale form; reload the page"), 403
+                abort(403)
+        return None
+
+    @app.after_request
+    def _headers(resp):
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.path in ("/login",) or request.path.startswith("/invite/"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.context_processor
+    def _ctx():
+        return {"user": getattr(g, "user", None), "csrf_token": getattr(g, "csrf", ""),
+                "is_admin": is_admin(getattr(g, "user", None))}
+
+    def _safe_next(value):
+        """Only same-site paths. An open redirect is a phishing primitive."""
+        v = (value or "").strip()
+        if not v.startswith("/") or v.startswith("//") or "\\" in v:
+            return url_for("index")
+        return v
+
+    # -- sign in / out -----------------------------------------------------
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if g.user and request.method == "GET":
+            return redirect(_safe_next(request.args.get("next")))
+        nxt = _safe_next(request.args.get("next") or request.form.get("next"))
+        if request.method == "GET":
+            return render_template("login.html", cfg=cfg, next=nxt, error=None,
+                                   n_users=store.count())
+        # /login is public, so the CSRF gate never ran for it. Without this a
+        # page anywhere could auto-submit a login form and silently put a
+        # reviewer into an account the attacker controls, where their work
+        # would be recorded under the attacker's name.
+        origin = request.headers.get("Origin") or request.headers.get("Referer") or ""
+        if origin:
+            from urllib.parse import urlsplit
+            o, h = urlsplit(origin), urlsplit(request.host_url)
+            if (o.netloc or h.netloc) != h.netloc:
+                return render_template(
+                    "login.html", cfg=cfg, next=nxt, n_users=store.count(),
+                    error="That sign-in did not come from this page. Try again here."), 403
+        source = client_source()
+        wait = store.locked_for(source)
+        if wait:
+            return render_template(
+                "login.html", cfg=cfg, next=nxt, n_users=store.count(),
+                error="Too many attempts. Try again in %d seconds." % wait), 429
+        username = (request.form.get("username") or "").strip()
+        password = request.form.get("password") or ""
+        user = store.verify_password(username, password)
+        if not user:
+            store.note_failure(source)
+            # one message for both halves: which of the two was wrong is
+            # exactly what a person guessing wants to learn
+            return render_template(
+                "login.html", cfg=cfg, next=nxt, n_users=store.count(),
+                error="That username and password do not match an account."), 401
+        store.clear_failures(source)
+        store.note_login(user["id"])
+        value, ttl = mint(user, key_path)
+        return _set_cookie(make_response(redirect(nxt)), value, ttl)
+
+    @app.route("/logout", methods=["GET", "POST"])
+    def logout():
+        """Sign out, and mean it.
+
+        Dropping the cookie only asks this browser to forget the token. The
+        token stays valid until it expires, so a copy taken from a shared
+        machine still works. There is no server-side session table to delete a
+        row from, so the lever is the account's epoch -- which ends this
+        account's other sessions too. That is the honest trade, and the button
+        says so.
+        """
+        if g.user:
+            store.bump_session_epoch(g.user["id"])
+        return _clear_cookie(make_response(redirect(url_for("login"))))
+
+    # -- redeem an invitation ---------------------------------------------
+    @app.route("/invite/<token>", methods=["GET", "POST"])
+    def invite(token):
+        inv = store.peek_invite(token)
+        if not inv:
+            return render_template("invite.html", cfg=cfg, token=token, invite=None,
+                                   error="That invitation has been used, revoked or "
+                                         "has expired."), 410
+        if request.method == "GET":
+            return render_template("invite.html", cfg=cfg, token=token, invite=inv,
+                                   error=None)
+        try:
+            user = store.redeem_invite(token, request.form.get("username"),
+                                       request.form.get("password"))
+        except acct.AccountError as e:
+            return render_template("invite.html", cfg=cfg, token=token, invite=inv,
+                                   error=str(e)), 400
+        store.note_login(user["id"])
+        value, ttl = mint(user, key_path)
+        return _set_cookie(make_response(redirect(url_for("index"))), value, ttl)
+
+    # -- your own account --------------------------------------------------
+    @app.route("/account", methods=["GET", "POST"])
+    def account():
+        msg = err = None
+        if request.method == "POST":
+            cur = request.form.get("current") or ""
+            new = request.form.get("new") or ""
+            confirm = request.form.get("confirm") or ""
+            if not store.verify_password(g.user["username"], cur):
+                err = "That is not your current password."
+            elif new != confirm:
+                err = "The two new passwords do not match."
+            else:
+                try:
+                    store.set_password(g.user["id"], new)
+                except acct.AccountError as e:
+                    err = str(e)
+                else:
+                    # the epoch bump just invalidated this browser too
+                    fresh = store.by_id(g.user["id"])
+                    value, ttl = mint(fresh, key_path)
+                    resp = make_response(render_template(
+                        "account.html", cfg=cfg, msg="Password changed. Every other "
+                        "signed-in browser has been signed out.", err=None))
+                    return _set_cookie(resp, value, ttl)
+        return render_template("account.html", cfg=cfg, msg=msg, err=err)
+
+    # -- administration ----------------------------------------------------
+    def _admin_page(error=None, status=200):
+        return render_template(
+            "admin.html", cfg=cfg, users=store.list_users(),
+            invites=store.list_invites(), roles=acct.ROLES,
+            surfaces=acct.SURFACES, surface_label=acct.SURFACE_LABEL,
+            assignments=with_progress(store.list_assignments()),
+            new_invite=request.args.get("token"), error=error), status
+
+    @app.route("/admin", methods=["GET"])
+    @require_admin
+    def admin():
+        return _admin_page()
+
+    # -- delegation --------------------------------------------------------
+    @app.route("/admin/assign", methods=["POST"])
+    @require_admin
+    def admin_assign():
+        due = (request.form.get("due") or "").strip()
+        due_at = None
+        if due:
+            try:
+                due_at = int(time.mktime(time.strptime(due, "%Y-%m-%d"))) + 86399
+            except (ValueError, OverflowError):
+                return _admin_page("A due date looks like 2026-09-30.", 400)
+        try:
+            store.create_assignment(
+                request.form.get("uid", type=int),
+                request.form.get("target"),
+                surface=request.form.get("surface") or "any",
+                created_by=g.user["id"], due_at=due_at,
+                note=request.form.get("note"))
+        except acct.AccountError as e:
+            return _admin_page(str(e), 400)
+        return redirect(url_for("admin"))
+
+    @app.route("/admin/assign/<int:assignment_id>/<what>", methods=["POST"])
+    @require_admin
+    def admin_assign_change(assignment_id, what):
+        if what == "cancel":
+            store.cancel_assignment(assignment_id)
+        elif what == "done":
+            store.complete_assignment(assignment_id)
+        else:
+            return _admin_page("Unknown action.", 400)
+        return redirect(url_for("admin"))
+
+    @app.route("/api/my_assignments")
+    def api_my_assignments():
+        """What the signed-in reviewer has been asked to do."""
+        rows = with_progress(store.list_assignments(g.user["id"], open_only=True))
+        return jsonify(assignments=rows, surface_label=acct.SURFACE_LABEL)
+
+    @app.route("/admin/invite", methods=["POST"])
+    @require_admin
+    def admin_invite():
+        try:
+            hours = float(request.form.get("hours") or 48)
+            token, _ = store.create_invite(
+                g.user["id"], role=request.form.get("role") or "member",
+                ttl=int(hours * 3600), note=request.form.get("note"),
+                actor_role=g.user["role"])
+        except (acct.AccountError, ValueError) as e:
+            return _admin_page(str(e), 400)
+        return redirect(url_for("admin", token=token))
+
+    @app.route("/admin/user", methods=["POST"])
+    @require_admin
+    def admin_user():
+        uid = request.form.get("uid", type=int)
+        what = request.form.get("what")
+        target = store.by_id(uid)
+        error = None
+        if not target:
+            error = "No such account."
+        elif target["role"] == "owner" and g.user["role"] != "owner":
+            error = "Only the owner can change the owner account."
+        elif uid == g.user["id"] and what in ("disable", "member", "delete"):
+            # locking yourself out is a support call, not a feature
+            error = "You cannot remove your own access. Ask another administrator."
+        elif uid == g.user["id"] and what in ("owner", "admin"):
+            # promoting yourself is how an admin would become the owner and
+            # then remove the real one
+            error = "You cannot change your own role."
+        elif what == "owner" and g.user["role"] != "owner":
+            error = "Only the owner can hand out the owner role."
+        else:
+            try:
+                if what == "disable":
+                    store.set_active(uid, False)
+                elif what == "enable":
+                    store.set_active(uid, True)
+                elif what in acct.ROLES:
+                    store.set_role(uid, what, actor_role=g.user["role"])
+                elif what == "delete":
+                    store.delete_user(uid)
+                elif what == "logout":
+                    store.bump_session_epoch(uid)
+                else:
+                    error = "Unknown action."
+            except acct.AccountError as e:
+                error = str(e)
+        if error:
+            return _admin_page(error, 400)
+        return redirect(url_for("admin"))
+
+    @app.route("/admin/invite/<int:invite_id>/revoke", methods=["POST"])
+    @require_admin
+    def admin_revoke(invite_id):
+        store.revoke_invite(invite_id)
+        return redirect(url_for("admin"))
+
+    @app.teardown_appcontext
+    def _close_accounts(_exc=None):
+        store.close_local()
+
+    return app

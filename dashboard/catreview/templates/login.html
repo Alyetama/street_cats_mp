@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>catreview &middot; sign in</title>
+<link rel="stylesheet" href="/static/catreview.css">
+</head><body class="gatepage">
+<main class="gate">
+  <div class="panel gatecard">
+    <div class="brand" style="margin-bottom:18px">street_cats_mp <b>/</b> review</div>
+    <h1>Sign in</h1>
+    <p class="sub">Your labels are recorded against this account, so the study can say
+      who judged what.</p>
+    {% if error %}<div class="stale" role="alert"><b>{{ error }}</b></div>{% endif %}
+    <form method="post" action="/login" autocomplete="on">
+      <input type="hidden" name="next" value="{{ next }}">
+      <label class="micro" for="username">username</label>
+      <input class="gateinput" id="username" name="username" autocomplete="username"
+             autocapitalize="off" autocorrect="off" spellcheck="false" required autofocus>
+      <label class="micro" for="password">password</label>
+      <input class="gateinput" id="password" name="password" type="password"
+             autocomplete="current-password" required>
+      <button class="btn primary gatebtn" type="submit">Sign in</button>
+    </form>
+    {% if not n_users %}
+    <p class="note" style="margin-top:18px">No accounts exist yet. Create the first one from
+      the command line:<br>
+      <code>run_dashboard.py useradd &lt;name&gt; --role owner</code></p>
+    {% endif %}
+  </div>
+</main>
+</body></html>

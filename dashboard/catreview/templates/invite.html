@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>catreview &middot; accept invitation</title>
+<link rel="stylesheet" href="/static/catreview.css">
+</head><body class="gatepage">
+<main class="gate">
+  <div class="panel gatecard">
+    <div class="brand" style="margin-bottom:18px">street_cats_mp <b>/</b> review</div>
+    <h1>{% if invite %}Choose a username{% else %}Invitation{% endif %}</h1>
+    {% if invite %}
+      <p class="sub">You have been invited to review as
+        <b>{{ invite.role }}</b>. Pick the name your annotations will be recorded under —
+        it is written into every label you make and cannot be changed afterwards.</p>
+      {% if error %}<div class="stale" role="alert"><b>{{ error }}</b></div>{% endif %}
+      <form method="post" action="/invite/{{ token }}">
+        <label class="micro" for="username">username</label>
+        <input class="gateinput" id="username" name="username" required autofocus
+               autocapitalize="off" autocorrect="off" spellcheck="false"
+               autocomplete="username">
+        <label class="micro" for="password">password</label>
+        <input class="gateinput" id="password" name="password" type="password"
+               autocomplete="new-password" required>
+        <p class="note">At least 10 characters, not your username, and not one of the
+          first passwords anybody tries.</p>
+        <button class="btn primary gatebtn" type="submit">Create the account</button>
+      </form>
+    {% else %}
+      <div class="stale" role="alert"><b>{{ error }}</b><br>
+        Ask whoever invited you for a new link.</div>
+      <p style="margin-top:16px"><a href="/login">Back to sign in</a></p>
+    {% endif %}
+  </div>
+</main>
+</body></html>

@@ -1,0 +1,122 @@
+{% extends "base.html" %}{% block title %}catreview · crop review{% endblock %}
+{% block body %}
+<div class="review">
+  <section class="stage">
+    <div class="well" id="well">
+      <img id="mainimg" alt="Candidate detection — click to adjust the crop rectangle">
+      <canvas id="cropcv" hidden></canvas>
+      <span class="pill well-badge" id="adjbadge" hidden>
+        <span class="dot" style="color:var(--acc)"></span>crop adjusted
+      </span>
+      <div class="well-read" id="adjread" hidden></div>
+      <div class="well-read" id="imgdims" hidden></div>
+      <div class="well-bar" id="adjbar" hidden>
+        <span class="micro">adjust from</span>
+        <div class="segmented" role="group" aria-label="Editing surface">
+          <button class="btn" data-surface="crop" title="the crop itself, at native resolution">crop</button>
+          <button class="btn" data-surface="context" title="a native-resolution window around the detection">context</button>
+          <button class="btn" data-surface="frame" title="the whole image">full frame</button>
+        </div>
+        <button class="btn ghost" id="adj-wider" title="show more of the frame">wider <kbd>]</kbd></button>
+        <button class="btn ghost" id="adj-tighter" title="show less of the frame">tighter <kbd>[</kbd></button>
+        <button class="btn ghost" id="adj-reset">reset <kbd>r</kbd></button>
+        <span class="grow"></span>
+        <button class="btn" id="adj-cancel">cancel <kbd>Esc</kbd></button>
+        <button class="btn primary" id="adj-apply">use this crop <kbd>Enter</kbd></button>
+      </div>
+    </div>
+
+    <div class="toolrow">
+      <span class="micro">view</span>
+      <div class="segmented" role="group" aria-label="Image view">
+        <button class="btn" data-view="crop">crop</button>
+        <button class="btn" data-view="context">context</button>
+        <button class="btn" data-view="frame">full frame</button>
+      </div>
+      <span class="micro">adjust from</span>
+      <div class="segmented edit" role="group" aria-label="Adjust the crop, starting from">
+        <button class="btn" id="adjust" data-open="crop"
+                title="Adjust the crop rectangle starting from the crop itself, at native resolution — for trimming an edge">crop <kbd>a</kbd></button>
+        <button class="btn" data-open="context"
+                title="Starting from a native-resolution window around the detection">context</button>
+        <button class="btn" data-open="frame"
+                title="Starting from the whole image, for an animal the detector missed entirely">frame</button>
+      </div>
+      <a class="btn ghost" id="fullres" target="_blank" rel="noopener">Native res &#8599;</a>
+      <button class="btn ghost" id="unskipbtn" title="return every deferred candidate to the queue">
+        Un-defer</button>
+      <span class="grow"></span>
+      <span id="imgstatus" class="status" role="status"></span>
+      <span id="progress" class="readout"></span>
+    </div>
+
+    <div class="strip" id="labelbar" role="group" aria-label="Verdict"></div>
+
+    <div class="hints">
+      <b>click the image</b> to adjust the crop · <kbd>f</kbd> cycle view ·
+      <kbd>a</kbd> adjust crop · <kbd>s</kbd> skip · <kbd>z</kbd> undo · <kbd>?</kbd> all keys
+      <span class="grow"></span>
+      <span>Counts on the keys are <b>this session</b>, not the queue.</span>
+    </div>
+  </section>
+
+  <aside class="rail">
+    <div class="panel">
+      <div class="sh">candidate</div>
+      <dl id="meta" class="kv"></dl>
+    </div>
+    <div class="panel advisory">
+      <div class="sh">automated evidence <span class="tag">advisory</span></div>
+      <p class="note">Machine output, shown for context. It never pre-fills a control: the study
+        reports human&ndash;automated agreement, and a pre-selected verdict would destroy that
+        comparison.</p>
+      <div id="adv"></div>
+    </div>
+    <div class="panel">
+      <div class="sh">this session</div>
+      <dl id="sess" class="kv"></dl>
+    </div>
+  </aside>
+</div>
+
+<div id="help" class="modal" hidden role="dialog" aria-modal="true" aria-label="Keyboard reference">
+  <div class="modalinner">
+    <h3>Keyboard</h3>
+    <div class="keys">
+      <span class="k"><kbd>c</kbd> <kbd>1</kbd></span><span>cat</span>
+      <span class="k"><kbd>d</kbd> <kbd>2</kbd></span><span>dog</span>
+      <span class="k"><kbd>o</kbd> <kbd>3</kbd></span><span>other animal</span>
+      <span class="k"><kbd>n</kbd> <kbd>4</kbd></span><span>not an animal</span>
+      <span class="k"><kbd>u</kbd> <kbd>5</kbd></span><span>unsure</span>
+      <span class="k"><kbd>f</kbd></span><span>cycle crop &rarr; context &rarr; full frame</span>
+      <span class="k"><kbd>a</kbd></span><span>adjust the crop rectangle</span>
+      <span class="k">click</span><span>clicking the picture does the same, on whichever
+        view is on screen</span>
+      <span class="k"><kbd>s</kbd></span><span>skip — defers the candidate, writes no label</span>
+      <span class="k"><kbd>z</kbd></span><span>undo the last label</span>
+      <span class="k"><kbd>Esc</kbd></span><span>close this</span>
+    </div>
+    <h3 style="margin-top:20px">While adjusting a crop</h3>
+    <div class="keys">
+      <span class="k"><kbd>f</kbd></span>
+      <span>switch what you are adjusting on: the <b>crop</b> itself (native resolution, for
+        trimming an edge), the <b>context</b> window around it, or the <b>full frame</b> (for an
+        animal the detector missed entirely). The rectangle carries across.</span>
+      <span class="k">drag</span><span>move the rectangle, or pull a handle to resize it</span>
+      <span class="k">drag outside</span><span>draw a replacement rectangle</span>
+      <span class="k"><kbd>&larr;</kbd><kbd>&rarr;</kbd><kbd>&uarr;</kbd><kbd>&darr;</kbd></span>
+      <span>nudge by one source pixel &mdash; hold <kbd>Shift</kbd> to resize instead,
+        <kbd>Alt</kbd> for ten pixels at a time</span>
+      <span class="k"><kbd>[</kbd> <kbd>]</kbd></span><span>tighten or widen the field of view</span>
+      <span class="k"><kbd>r</kbd></span><span>back to the detector's rectangle</span>
+      <span class="k"><kbd>Enter</kbd></span><span>use this crop</span>
+      <span class="k"><kbd>Esc</kbd></span><span>discard the change</span>
+    </div>
+    <p class="note" style="margin-top:16px">A corrected rectangle is saved with your label, in
+      source-frame pixels, and the crop export re-cuts the training image from the frame rather
+      than linking the detector's cut.</p>
+    <button class="btn" style="margin-top:14px" onclick="document.getElementById('help').hidden=true">Close</button>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/static/crop_review.js"></script>{% endblock %}

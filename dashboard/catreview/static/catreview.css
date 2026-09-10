@@ -1,0 +1,651 @@
+/* catreview — visual system.
+ *
+ * The instrument, not the dashboard. This is a screen someone sits at for
+ * hours making the same five-way decision, so the rules are:
+ *
+ *   1. Nothing that carries a decision may move between candidates. The image
+ *      well, the tool row and the decision strip are all FIXED heights, and
+ *      the only row allowed to reflow (the hint line) sits below every button.
+ *   2. Colour means one thing at a time. The five label hues are a taxonomy
+ *      and are never reused for anything else; amber is the instrument's own
+ *      readout colour (focus, active state, advisory, magnitude) and is never
+ *      a label. A grey is never a class.
+ *   3. Numbers are monospace and tabular; prose is sans. Headline figures are
+ *      sans with proportional digits — tabular figures make a large standalone
+ *      number look loose.
+ *
+ * No third-party CSS, no webfont, no CDN: the whole surface is system faces.
+ */
+
+:root{
+  /* --- surfaces: an elevation ladder, not five shades of black -----------
+     The old set stepped 1.07:1 from the page to a card and 1.09:1 from a card
+     to a control, so a panel had no edge and a button had no body: the whole
+     screen read as one black plane with text on it. Every plane below is a
+     fixed step in OKLab lightness (~0.05 L, which is where a plane change
+     becomes visible on a dark screen) and the ladder is measured, not judged.
+     The photograph stays the darkest thing on the screen, so the picture is
+     what the eye falls into and the chrome sits above it. */
+  --ground:#151a20;      /* page plane                    okL .215           */
+  --panel:#20252c;       /* cards, chart surface          okL .263           */
+  --raised:#2d323a;      /* controls sitting on a panel   okL .316           */
+  --raised-2:#373d46;    /* a control under the pointer   okL .358           */
+  --well:#05070a;        /* image wells: near-black and neutral, so the      */
+                         /* surround never shifts how an exposure reads      */
+
+  /* Three edges, three jobs. A rule inside a panel must not shout; the
+     outline of an object has to be seen; a control's edge has to be found
+     without hunting. The old pair sat at 1.2-1.6:1 against their own
+     surface, which is not an edge, it is a rumour. */
+  --line-soft:#3c414a;   /* rules inside a panel, chart grid   1.5:1         */
+  --line:#545b66;        /* the outline of a card, well, tile  2.3:1         */
+  --line-2:#6c7583;      /* control edges, emphasis, axes      3.3:1         */
+
+  /* A 1px top highlight is what makes a dark plane read as a surface with
+     light falling on it rather than as a lighter rectangle. */
+  --lift:inset 0 1px 0 rgba(255,255,255,.055);
+  --shadow:0 1px 2px rgba(0,0,0,.45),0 10px 26px -14px rgba(0,0,0,.8);
+  --shadow-lg:0 18px 50px -12px rgba(0,0,0,.78);
+
+  /* --- ink -------------------------------------------------------------- */
+  /* Ratios are against the LIGHTEST surface ink ever lands on, --raised. */
+  --ink:#e3e8f0;         /* 10.5:1                                           */
+  --ink-2:#b4bbc6;       /*  6.7:1                                           */
+  --ink-3:#979fab;       /* micro-labels; 4.8:1, so they clear AA everywhere  */
+
+  /* --- the instrument's own colour -------------------------------------- */
+  /* Amber is chrome and magnitude: focus rings, the active view, the
+     ADVISORY channel, progress meters, the throughput plot, the agreement
+     heatmap. It is deliberately NOT in the taxonomy, so an amber mark can
+     never be mistaken for a class. */
+  --acc:#f0a53a;
+  --acc-2:#c07f22;
+  /* "this control is on" has to read as LIT. At #3d2c11 it was darker than
+     the control it replaced, so an active button looked pressed out of the
+     panel rather than switched on. This sits one step above --raised. */
+  --acc-dim:#4e3919;
+  --on-acc:#19130a;      /* ink printed on amber, 8.9:1                      */
+
+  /* Amber sequential ramp, low -> high magnitude on a dark surface.
+     Luminance is monotonic; step 1 is allowed to recede into the panel
+     because it only ever means "near zero". */
+  --seq-1:#372c1d; --seq-2:#554124; --seq-3:#74562b; --seq-4:#956d30;
+  --seq-5:#b88535; --seq-6:#dc9d39; --seq-7:#ffb63b;
+
+  /* --- the taxonomy ----------------------------------------------------- */
+  /* Fixed slots, assigned once, never cycled and never reordered. Re-stepped
+     to a single OKLab lightness (L .660, the top of the dark-mode band) when
+     the surfaces below them were lifted: same five hues, one family, and the
+     set now clears the lighter planes. Re-validated as a categorical set
+     against --panel: worst adjacent CVD dE 10.8 (was 8.4 -- out of the 6-8
+     warning band entirely), worst adjacent normal-vision dE 19.1, every slot
+     over 3:1. A legend is always present and every chart direct-labels, so
+     identity never rests on hue alone. */
+  --cat:#2eaa7b;
+  --dog:#c68200;
+  --other_animal:#4593f2;
+  --not_animal:#e25d8c;
+  --unsure:#8d82e6;
+
+  --danger:#e66767;
+
+  /* --- type ------------------------------------------------------------- */
+  --sans:ui-sans-serif,system-ui,"Inter","Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,"Liberation Mono",monospace;
+
+  --r:7px;               /* card radius   */
+  --r-sm:5px;            /* control radius */
+
+  /* Every control in a row is this tall, full stop. Letting height fall out
+     of the content made a button with a <kbd> in it 32px and one without
+     26.5px, so a tool row was visibly ragged. Compact variants use --ctl-h-sm. */
+  --ctl-h:30px;
+  --ctl-h-sm:24px;
+
+  /* Fixed review-image height. Every control below the image keeps a
+     constant y across candidates, so muscle memory survives a portrait crop
+     following a 2:1 panorama. */
+  --stage-h:58vh;
+  --toolrow-h:40px;
+  --strip-h:78px;
+}
+@media (max-height:900px){:root{--stage-h:54vh}}
+@media (max-height:760px){:root{--stage-h:48vh;--strip-h:70px}}
+
+*{box-sizing:border-box}
+/* `hidden` wins over every display rule below: the help modal, the crop
+   editor's toolbar and its badge are all toggled through el.hidden and all
+   carry a display value of their own. */
+[hidden]{display:none!important}
+html{color-scheme:dark}
+body{
+  margin:0;color:var(--ink);
+  /* Two very low radials so the page is a lit room rather than a flat fill.
+     Fixed, so scrolling does not drag the light with it, and quiet enough to
+     be felt before it is noticed -- nothing here competes with a photograph. */
+  background:
+    radial-gradient(1100px 420px at 82% -10%, rgba(240,165,58,.05), transparent 62%),
+    radial-gradient(900px 480px at 2% -4%, rgba(90,125,180,.07), transparent 64%),
+    var(--ground);
+  background-attachment:fixed;
+  font:400 13.5px/1.5 var(--sans);
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--acc);text-decoration:none}
+a:hover{text-decoration:underline}
+code,kbd,.mono,.path{font-family:var(--mono)}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:3px}
+::selection{background:var(--acc);color:var(--on-acc)}
+
+/* ── the instrument's voice ────────────────────────────────────────────────
+   Every small label in the app is set this way: mono, uppercase, wide. It is
+   the one typographic device that carries the personality, so nothing else
+   needs to. */
+.micro,.sh,.tbl th,.cap-name,.legend-h{
+  font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;
+  text-transform:uppercase;color:var(--ink-3);font-weight:500;
+}
+
+kbd{
+  font-family:var(--mono);font-size:10px;line-height:1;
+  background:var(--ground);border:1px solid var(--line-2);border-bottom-width:2px;
+  border-radius:3px;padding:3px 5px 2px;color:var(--ink-2);
+}
+
+/* ── shell ─────────────────────────────────────────────────────────────── */
+.topbar{
+  display:flex;align-items:center;gap:22px;height:48px;padding:0 20px;
+  background:var(--panel);border-bottom:1px solid var(--line);
+  box-shadow:var(--lift),0 1px 0 rgba(0,0,0,.5),0 8px 20px -14px rgba(0,0,0,.9);
+  position:sticky;top:0;z-index:20;
+}
+.brand{
+  font-family:var(--mono);font-size:12px;letter-spacing:.06em;font-weight:600;
+  color:var(--ink);white-space:nowrap;
+}
+.brand b{color:var(--acc);font-weight:600}
+.topbar nav{display:flex;gap:2px}
+.topbar nav a{
+  color:var(--ink-2);padding:6px 11px;border-radius:var(--r-sm);
+  font-size:13px;line-height:1;position:relative;
+}
+.topbar nav a:hover{background:var(--raised);text-decoration:none;color:var(--ink)}
+.topbar nav a[aria-current=page]{color:var(--ink);background:var(--raised)}
+.topbar nav a[aria-current=page]::after{
+  content:"";position:absolute;left:11px;right:11px;bottom:-14px;height:2px;background:var(--acc);
+}
+.who{margin-left:auto;display:flex;align-items:center;gap:8px}
+.who .micro{white-space:nowrap}
+.topbar input{
+  background:var(--ground);border:1px solid var(--line-2);color:var(--ink);
+  border-radius:var(--r-sm);padding:5px 8px;font:12px/1 var(--mono);width:13ch;
+}
+.topbar input:focus{border-color:var(--acc);outline:none}
+
+main{padding:20px;max-width:1680px;margin:0 auto}
+
+h1{font-size:19px;font-weight:600;margin:0 0 4px;letter-spacing:-.01em}
+h2{font-size:15px;font-weight:600;margin:26px 0 10px;letter-spacing:-.005em}
+.sub{color:var(--ink-2);font-size:12.5px;margin:0 0 18px}
+.muted{color:var(--ink-3)}
+.tiny{font-size:11.5px}
+.grow{flex:1;min-width:8px}
+
+/* ── controls ──────────────────────────────────────────────────────────── */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  height:var(--ctl-h);flex:0 0 auto;
+  background:var(--raised);border:1px solid var(--line-2);color:var(--ink-2);
+  border-radius:var(--r-sm);padding:0 11px;cursor:pointer;box-shadow:var(--lift);
+  font:500 12.5px/1 var(--sans);white-space:nowrap;
+  transition:background .1s ease,color .1s ease,border-color .1s ease;
+}
+/* a keycap must not be able to push its button taller than the row */
+.btn kbd{flex:0 0 auto}
+.btn:hover{background:var(--raised-2);color:var(--ink);text-decoration:none}
+.btn:active{transform:translateY(1px)}
+.btn[disabled]{opacity:.45;cursor:default}
+.btn.on{border-color:var(--acc);color:var(--acc);background:var(--acc-dim)}
+.btn.ghost{background:transparent;box-shadow:none}
+.btn.ghost:hover{background:var(--raised)}
+.btn.primary{border-color:var(--acc);background:var(--acc);color:var(--on-acc);font-weight:600}
+.btn.primary:hover{background:#ffb551;color:var(--on-acc)}
+
+.segmented{
+  display:inline-flex;height:var(--ctl-h);flex:0 0 auto;background:var(--raised);
+  border:1px solid var(--line-2);border-radius:var(--r-sm);overflow:hidden;
+  box-shadow:var(--lift);
+}
+.segmented .btn{border:0;border-radius:0;background:transparent;padding:0 13px;height:100%;box-shadow:none}
+.segmented .btn+.btn{border-left:1px solid var(--line-2)}
+.segmented .btn.on{background:var(--acc-dim);color:var(--acc)}
+/* the editing group sits next to the view group and reads the same words, so
+   it wears the instrument's own colour to say it does something rather than
+   merely showing something */
+.segmented.edit{border-color:var(--acc-2)}
+.segmented.edit .btn{color:var(--acc);opacity:.85}
+.segmented.edit .btn:hover{opacity:1;background:var(--acc-dim)}
+.segmented.edit .btn+.btn{border-left-color:var(--acc-2)}
+.segmented.edit .btn.on{background:var(--acc);color:var(--on-acc);opacity:1}
+.segmented.edit .btn.on kbd{background:rgba(0,0,0,.25);border-color:rgba(0,0,0,.35);color:var(--on-acc)}
+
+select,input[type=text]{
+  background:var(--raised);color:var(--ink);border:1px solid var(--line-2);box-shadow:var(--lift);
+  border-radius:var(--r-sm);height:var(--ctl-h);padding:0 7px;
+  font:12.5px/1 var(--sans);
+}
+label.field{display:inline-flex;align-items:center;gap:6px}
+
+.pill{
+  display:inline-flex;align-items:center;gap:6px;
+  background:var(--raised);border:1px solid var(--line-2);border-radius:99px;
+  padding:3px 10px;font:500 11.5px/1.4 var(--sans);color:var(--ink-2);
+}
+/* a class dot carries the hue so the text beside it does not have to: the
+   taxonomy lives in the dark-mode lightness band, which is bright enough for
+   a mark and not always bright enough for 12px type */
+.dot{width:8px;height:8px;border-radius:50%;background:currentColor;flex:0 0 auto}
+.tag{
+  background:var(--acc);color:var(--on-acc);border-radius:3px;padding:1px 5px;
+  font:700 9.5px/1.5 var(--mono);letter-spacing:.08em;text-transform:uppercase;
+}
+.tag.quiet{background:transparent;color:var(--acc);border:1px solid var(--acc-2)}
+
+/* ── cards & tables ────────────────────────────────────────────────────── */
+.panel{
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r);
+  padding:14px 16px;box-shadow:var(--lift),var(--shadow);
+}
+/* a panel's title is a header, so it gets a rule: the eye should not have
+   to work out where the heading stops and the reading starts */
+.panel>.sh{
+  display:flex;align-items:center;gap:8px;margin:0 0 12px;
+  padding-bottom:9px;border-bottom:1px solid var(--line-soft);
+}
+
+/* cards take their content's height rather than their neighbour's: a card
+   holding one bar should not be stretched to the height of the card holding a
+   plot beside it */
+.grid{display:grid;gap:14px;grid-template-columns:repeat(12,1fr);align-items:start}
+.g3{grid-column:span 3}.g4{grid-column:span 4}.g5{grid-column:span 5}
+.g6{grid-column:span 6}.g7{grid-column:span 7}.g8{grid-column:span 8}
+.g12{grid-column:span 12}
+@media (max-width:1180px){
+  .g3{grid-column:span 6}.g4,.g5,.g6,.g7,.g8{grid-column:span 12}
+}
+
+.tbl{border-collapse:collapse;width:100%;font-size:12.5px}
+.tbl th{
+  text-align:left;padding:0 10px 7px;border-bottom:1px solid var(--line-2);
+  font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;
+  text-transform:uppercase;color:var(--ink-3);font-weight:500;white-space:nowrap;
+}
+.tbl td{padding:7px 10px;border-bottom:1px solid var(--line-soft);vertical-align:middle}
+/* banding does the work a 1.3:1 hairline could not: it separates rows
+   without drawing five lines across every panel */
+.tbl tbody tr:nth-child(even) td{background:rgba(255,255,255,.022)}
+.tbl tr:last-child td{border-bottom:0}
+.tbl td.num,.tbl th.num{text-align:right}
+.tbl td.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.tbl tbody tr:hover td{background:rgba(255,255,255,.055)}
+.tblwrap{overflow-x:auto}
+.path{font-size:11.5px;color:var(--ink-2);word-break:break-all}
+
+/* key/value readout — the sidebar's basic unit */
+dl.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;margin:0;font-size:12px}
+dl.kv dt{
+  font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;
+  text-transform:uppercase;color:var(--ink-3);white-space:nowrap;padding-top:1px;
+}
+dl.kv dd{
+  margin:0;font-family:var(--mono);font-variant-numeric:tabular-nums;
+  color:var(--ink);overflow-wrap:anywhere;
+}
+
+/* ── figures ───────────────────────────────────────────────────────────── */
+/* Hero and stat values stay in the sans with proportional digits: tabular
+   figures make a large standalone number look loose. */
+.hero{font:600 44px/1 var(--sans);letter-spacing:-.025em}
+.stat{display:flex;flex-direction:column;gap:5px}
+.stat .v{font:600 26px/1 var(--sans);letter-spacing:-.02em}
+.stat .v.sm{font-size:19px}
+.stat .foot{font-size:11.5px;color:var(--ink-3)}
+
+/* ── review layout ─────────────────────────────────────────────────────── */
+.review{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;align-items:start}
+@media (max-width:1080px){.review{grid-template-columns:minmax(0,1fr)}}
+.stage{display:flex;flex-direction:column;gap:10px;min-width:0}
+
+.well{
+  position:relative;background:var(--well);border:1px solid var(--line);
+  border-radius:var(--r);height:var(--stage-h);flex:0 0 var(--stage-h);
+  display:flex;align-items:center;justify-content:center;overflow:hidden;
+}
+.well img{width:100%;height:100%;object-fit:contain;display:block;image-rendering:auto}
+/* the picture is a control: clicking it opens the crop editor. Scoped to the
+   review well — the grid's lightbox reuses .well and its image does nothing
+   when clicked, so it must not advertise otherwise. */
+#well:not(.editing):not(.done) img{cursor:crosshair}
+/* A pane waiting on a spinning disk must not look like a pane that failed. */
+.well img.loading{opacity:.3;transition:opacity .12s ease}
+.well canvas{position:absolute;inset:0;width:100%;height:100%}
+.well.editing{border-color:var(--acc)}
+/* an exhausted queue is a finished job, not a broken image */
+.well.done::after{
+  content:"Nothing more to show here";
+  color:var(--ink-3);font-size:13px;
+}
+
+.well-badge{
+  position:absolute;left:10px;top:10px;z-index:2;pointer-events:none;
+  background:rgba(11,13,17,.86);border:1px solid var(--acc-2);
+}
+.well-bar{
+  position:absolute;left:0;right:0;bottom:0;z-index:3;display:flex;
+  align-items:center;gap:8px;padding:9px 12px;flex-wrap:wrap;
+  background:linear-gradient(to top,rgba(5,7,10,.96),rgba(5,7,10,.72));
+  border-top:1px solid var(--line-2);
+}
+.well-read{
+  position:absolute;right:10px;top:10px;z-index:2;pointer-events:none;
+  font:11px/1.5 var(--mono);font-variant-numeric:tabular-nums;color:var(--ink-2);
+  background:rgba(11,13,17,.8);border:1px solid var(--line);
+  border-radius:var(--r-sm);padding:4px 8px;white-space:pre;
+}
+
+/* The tool row never wraps: a second line would push the decision strip down
+   and move every label button. */
+.toolrow{
+  display:flex;align-items:center;gap:9px;flex-wrap:nowrap;
+  height:var(--toolrow-h);min-height:var(--toolrow-h);
+}
+.toolrow>*{flex:0 0 auto}
+.toolrow .grow{flex:1 1 auto}
+/* The readout is the one thing in this row that may give up space. Without
+   this it kept its full width and pushed itself off the end of the row
+   instead of truncating, which is the opposite of what it should do. */
+.toolrow .readout{flex:0 1 auto;min-width:0}
+/* Between the single-column breakpoint and a comfortably wide window the
+   stage is narrow but the rail is still there, and the row wants more width
+   than it has. The two group captions are the first thing to go: the amber
+   editing group and the tooltips still say which is which. */
+@media (max-width:1400px){
+  .toolrow > .micro{display:none}
+}
+.status{
+  min-width:11ch;text-align:right;font:11px/1 var(--mono);color:var(--ink-3);
+  white-space:nowrap;
+}
+/* It reserves a constant width so a "loading" appearing and going does not
+   shuffle what is beside it -- but it sits AFTER the spacer, so it can only
+   ever move the readout, never a control. Idle, that reserved width was
+   enough to push the readout off the end of a narrow row. */
+.status:empty{min-width:0}
+.status.failed{color:var(--danger);font-weight:700}
+.readout{
+  flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  text-align:right;font:11.5px/1 var(--mono);font-variant-numeric:tabular-nums;
+  color:var(--ink-2);
+}
+
+/* ── the decision strip ────────────────────────────────────────────────────
+   The signature of the application. Five keycaps, fixed size, edge-lit in the
+   class hue — and the fill inside each cap is that class's share of the
+   decisions made this session. The primary control is also the readout, so
+   the reviewer sees their own distribution drifting without looking away from
+   the image. No control is ever pre-selected: the human verdict has to be
+   independent of the advisory panel. */
+.strip{
+  display:flex;align-items:stretch;gap:8px;flex-wrap:nowrap;
+  height:var(--strip-h);min-height:var(--strip-h);
+}
+.cap{
+  --c:var(--ink-3);
+  position:relative;flex:0 0 112px;overflow:hidden;box-shadow:var(--lift);
+  background:var(--raised);border:1px solid var(--line-2);
+  border-bottom:3px solid var(--c);border-radius:var(--r-sm);
+  cursor:pointer;text-align:left;padding:9px 11px;
+  display:flex;flex-direction:column;justify-content:space-between;
+  color:var(--ink);transition:border-color .1s ease,background .1s ease;
+}
+.cap:hover{background:var(--raised-2)}
+.cap:active{transform:translateY(1px)}
+.cap.aux{flex:0 0 96px}
+.cap-fill{
+  position:absolute;left:0;right:0;bottom:0;background:var(--c);opacity:.22;
+  transition:height .16s ease;pointer-events:none;
+}
+.cap-top{position:relative;display:flex;align-items:center;justify-content:space-between;gap:6px}
+.cap-name{position:relative;color:var(--ink-2);font-size:10px}
+/* The count is the one place a class hue is allowed to be type, so it has to
+   be large type: at 15px/600 it needed 4.5:1 and the taxonomy sits at 3.8-4.4
+   on a lifted control. At 19px/700 the requirement is 3:1, every hue clears
+   it, and the cap reads harder from across a desk. */
+.cap-n{position:relative;font:700 19px/1 var(--sans);letter-spacing:-.02em;color:var(--c)}
+.cap.aux .cap-n{color:var(--ink-3);font-size:12px;font-family:var(--mono)}
+.cap.flash{background:var(--c);color:var(--on-acc)}
+.cap.flash .cap-name,.cap.flash .cap-n{color:var(--on-acc)}
+.cap.flash kbd{background:rgba(0,0,0,.25);border-color:rgba(0,0,0,.4);color:var(--on-acc)}
+@media (prefers-reduced-motion:reduce){.cap,.cap-fill{transition:none}}
+
+.hints{
+  display:flex;gap:9px;align-items:center;flex-wrap:wrap;min-height:32px;
+  font-size:11.5px;color:var(--ink-3);
+}
+.hints b{color:var(--ink-2);font-weight:600}
+
+/* ── review rail ───────────────────────────────────────────────────────── */
+.rail{display:flex;flex-direction:column;gap:12px;min-width:0}
+.rail .panel{padding:12px 14px}
+.advisory{border-left:2px solid var(--acc)}
+.note{font-size:11.5px;color:var(--ink-3);margin:0 0 10px;line-height:1.45}
+
+/* advisory bars: a probability is easier to feel as a length than to read as
+   a decimal, so it gets both. Amber, because it is machine output — never a
+   taxonomy hue, which would look like a vote for a class. */
+.pbar{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;margin:3px 0 8px}
+.pbar-track{height:5px;border-radius:3px;background:var(--ground);overflow:hidden}
+.pbar-fill{height:100%;background:var(--acc);border-radius:3px}
+.pbar-val{font:11.5px/1 var(--mono);font-variant-numeric:tabular-nums;color:var(--ink-2)}
+
+/* ── frame annotation canvas ───────────────────────────────────────────── */
+.canvaswrap{
+  background:var(--well);border:1px solid var(--line);border-radius:var(--r);
+  overflow:hidden;height:66vh;position:relative;cursor:crosshair;
+}
+.canvaswrap canvas{position:absolute;left:0;top:0}
+.boxlist{margin:0;padding:0;list-style:none;font-size:12px}
+.boxlist li{
+  display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:var(--r-sm);
+  cursor:pointer;font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--ink-2);
+}
+.boxlist li:hover{background:var(--raised)}
+.boxlist li.sel{background:var(--acc-dim);color:var(--acc)}
+.boxlist li .swatch{width:9px;height:9px;border-radius:2px;flex:0 0 auto}
+
+/* ── grid triage ───────────────────────────────────────────────────────────
+   A contact sheet. The tiles are the only loud thing on the page: no machine
+   evidence rides along here, so there is nothing else competing for the eye. */
+:root{--tile:158px}
+.sheetpage{display:flex;flex-direction:column;gap:12px}
+.notice{
+  margin:0;padding:9px 13px;font-size:11.5px;line-height:1.5;color:var(--ink-3);
+  background:var(--panel);border:1px solid var(--line);border-left:2px solid var(--acc);
+  border-radius:var(--r);
+}
+.notice b{color:var(--ink-2)}
+.notice code{color:var(--acc);font-size:11px}
+
+.sheetwrap{position:relative;user-select:none}
+.sheet{
+  display:grid;gap:8px;align-content:start;
+  grid-template-columns:repeat(auto-fill,minmax(var(--tile),1fr));
+}
+.tile{
+  position:relative;padding:0;overflow:hidden;cursor:pointer;
+  background:var(--well);border:1px solid var(--line);border-radius:var(--r-sm);
+  aspect-ratio:1/1;display:block;
+}
+.tile img{width:100%;height:100%;object-fit:contain;display:block}
+.tile.broken{border-color:var(--danger)}
+.tile.broken::after{
+  content:"no image";position:absolute;inset:0;display:flex;align-items:center;
+  justify-content:center;font:11px var(--mono);color:var(--danger);
+}
+.tile-id{
+  position:absolute;left:0;right:0;bottom:0;padding:3px 5px;
+  font:9.5px/1.3 var(--mono);color:var(--ink-2);
+  background:linear-gradient(to top,rgba(5,7,10,.92),rgba(5,7,10,0));
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left;
+}
+.tile-mark{
+  position:absolute;right:5px;top:5px;width:15px;height:15px;border-radius:4px;
+  border:1.5px solid rgba(233,236,242,.45);background:rgba(5,7,10,.5);
+}
+.tile.sel{border-color:var(--acc)}
+.tile.sel::before{
+  content:"";position:absolute;inset:0;background:var(--acc);opacity:.16;pointer-events:none;
+}
+.tile.sel .tile-mark{background:var(--acc);border-color:var(--acc)}
+.tile.sel .tile-mark::after{
+  content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;
+  border:solid var(--on-acc);border-width:0 2px 2px 0;transform:rotate(42deg);
+}
+/* the keyboard cursor is a different channel from selection: a ring, not a
+   fill, so a tile can be both at once and read as both */
+.tile.cursor{box-shadow:0 0 0 2px var(--ink) inset}
+#selcount.armed{color:var(--acc)}
+.marquee{
+  position:absolute;z-index:5;pointer-events:none;
+  border:1px solid var(--acc);background:rgba(240,165,58,.12);border-radius:2px;
+}
+
+/* the tile view: a real look at one candidate without leaving the sheet */
+.lbinner{
+  background:var(--panel);border:1px solid var(--line-2);border-radius:var(--r);
+  box-shadow:var(--lift),var(--shadow-lg);
+  padding:14px;width:min(1100px,96vw);display:flex;flex-direction:column;gap:10px;
+}
+.lbinner .well{height:min(62vh,620px);flex:0 0 auto}
+
+/* ── annotations grid ──────────────────────────────────────────────────── */
+.filters{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+#an-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(232px,1fr));
+ gap:12px;align-items:start}
+.acard{
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r);
+  box-shadow:var(--lift),var(--shadow);
+  padding:9px;display:flex;flex-direction:column;gap:8px;min-width:0;
+}
+.acard:hover{border-color:var(--line-2)}
+.acard a.thumb{display:block;background:var(--well);border:1px solid var(--line);
+  border-radius:var(--r-sm);overflow:hidden}
+.acard img{width:100%;height:148px;object-fit:contain;display:block}
+.acard .row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.acard .actions{display:flex;gap:5px;flex-wrap:wrap}
+.acard .actions .btn{height:var(--ctl-h-sm);padding:0 8px;font-size:11px}
+.acard dl.kv{font-size:11px;gap:2px 8px}
+.acard dl.kv dt{font-size:9.5px}
+
+/* ── charts ────────────────────────────────────────────────────────────── */
+.chart{position:relative}
+.chart svg{display:block;width:100%;overflow:visible}
+.chart .grid line{stroke:var(--line-soft);stroke-width:1;shape-rendering:crispEdges}
+.chart .axis line{stroke:var(--line-2);stroke-width:1;shape-rendering:crispEdges}
+.chart text:not([fill]){fill:var(--ink-3)}
+/* a direct label sits on top of the mark it belongs to; if it takes the
+   pointer it steals the mark's own hover and the tooltip never appears */
+.chart text{font-family:var(--mono);font-size:10px;pointer-events:none}
+.chart text.val{fill:var(--ink-2);font-variant-numeric:tabular-nums}
+.chart .hit{fill:transparent}
+.chart .crosshair{stroke:var(--line-2);stroke-width:1}
+
+.legend{display:flex;flex-wrap:wrap;gap:7px 16px;margin-top:12px}
+.legend .item{display:inline-flex;align-items:center;gap:6px;font:11.5px/1 var(--sans);color:var(--ink-2)}
+.legend .swatch{width:9px;height:9px;border-radius:2px;flex:0 0 auto}
+.legend .n{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--ink-3)}
+
+.tip{
+  position:absolute;z-index:30;pointer-events:none;opacity:0;transition:opacity .08s ease;
+  background:var(--raised-2);border:1px solid var(--line-2);border-radius:var(--r-sm);
+  padding:7px 9px;font:11.5px/1.5 var(--sans);color:var(--ink);
+  box-shadow:var(--lift),var(--shadow-lg);white-space:nowrap;
+}
+.tip.on{opacity:1}
+.tip .k{color:var(--ink-3);font-family:var(--mono);font-size:10px;letter-spacing:.06em;text-transform:uppercase}
+.tip .v{font-family:var(--mono);font-variant-numeric:tabular-nums}
+
+/* meter: one ratio against a limit. The unfilled track is a darker step of
+   the same ramp, so the state reads across the whole bar. */
+.meter{height:8px;border-radius:4px;background:var(--seq-1);overflow:hidden}
+.meter>span{display:block;height:100%;background:var(--acc);border-radius:4px}
+.meter.thin{height:5px}
+
+.tabletoggle{height:var(--ctl-h-sm);padding:0 9px;font-size:11px;margin-left:auto}
+.tableview{margin-top:12px;max-height:280px;overflow:auto}
+
+/* ── the sign-in gate ───────────────────────────────────────────────────── */
+.gatepage{display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px}
+.gate{width:100%;max-width:420px}
+.gatecard{padding:28px 30px}
+.gatecard h1{font-size:22px;margin:0 0 6px}
+.gatecard form{display:flex;flex-direction:column;gap:6px;margin-top:18px}
+.gatecard .micro{margin-top:10px}
+.gateinput{
+  background:var(--ground);border:1px solid var(--line-2);color:var(--ink);
+  border-radius:var(--r-sm);height:var(--ctl-h);padding:0 10px;width:100%;
+  font:13px/1 var(--mono);
+}
+.gateinput:focus{border-color:var(--acc);outline:none}
+.gatebtn{width:100%;margin-top:20px;justify-content:center}
+.who form{display:inline-flex}
+
+/* ── modal & flash ─────────────────────────────────────────────────────── */
+.modal{position:fixed;inset:0;background:rgba(4,5,8,.76);backdrop-filter:blur(2px);display:flex;
+  align-items:center;justify-content:center;z-index:60;padding:20px;overflow:auto}
+.modalinner{
+  background:var(--panel);border:1px solid var(--line-2);border-radius:var(--r);
+  box-shadow:var(--lift),var(--shadow-lg);
+  padding:20px 24px;max-width:560px;width:100%;
+  max-height:calc(100vh - 40px);overflow-y:auto;overscroll-behavior:contain;
+}
+.modalinner h3{margin:0 0 14px;font-size:15px}
+.keys{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;font-size:12.5px;align-items:center}
+.keys .k{text-align:right;white-space:nowrap}
+
+.flash{
+  position:fixed;right:18px;bottom:18px;z-index:70;max-width:520px;
+  background:var(--panel);border:1px solid var(--line-2);border-left:3px solid var(--acc);
+  border-radius:var(--r);padding:10px 14px;font-size:12.5px;color:var(--ink);
+  box-shadow:var(--lift),var(--shadow-lg);
+}
+.flash.bad{border-left-color:var(--danger)}
+
+/* The page could not reach the API. Unlike a toast, this stays until a load
+   succeeds -- an empty dashboard has to say whether it is empty or broken. */
+.banner{
+  display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+  background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--acc);
+  border-radius:var(--r);padding:11px 14px;margin:0 0 16px;
+  font-size:12.5px;color:var(--ink-2);box-shadow:var(--lift),var(--shadow);
+}
+.banner b{color:var(--ink)}
+.banner .btn{margin-left:auto}
+.banner.bad{border-left-color:var(--danger)}
+.banner.bad b{color:var(--danger)}
+
+/* shown when a page's markup and its script disagree -- see CR.requires */
+.stale{
+  background:#33191c;border:1px solid var(--danger);border-left:3px solid var(--danger);
+  border-radius:var(--r);padding:14px 16px;margin:0 0 18px;font-size:13px;line-height:1.55;
+  color:var(--ink);
+}
+.stale b{color:var(--danger)}
+.stale code{color:var(--ink-2);font-size:12px}
+
+.empty{
+  border:1px dashed var(--line);border-radius:var(--r);padding:26px;
+  background:rgba(255,255,255,.014);
+  text-align:center;color:var(--ink-3);font-size:12.5px;
+}
+.empty b{display:block;color:var(--ink-2);font-size:13.5px;margin-bottom:5px}
