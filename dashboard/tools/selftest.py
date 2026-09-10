@@ -34,6 +34,17 @@ SCHEMA_10_SQL = SCHEMA_SQL.replace(",\n    crop_box     TEXT", "")
 CHECKS = []
 
 
+def _raises(fn, exc):
+    """True when calling fn raises exc. Used by the policy checks below."""
+    try:
+        fn()
+    except exc:
+        return True
+    except Exception:
+        return False
+    return False
+
+
 def ck(name, ok, detail=""):
     CHECKS.append((name, bool(ok), str(detail)[:200]))
     print("%-4s %-46s %s" % ("PASS" if ok else "FAIL", name, detail))
@@ -774,6 +785,49 @@ def run(root=None, keep=False, bind_port=None):
     ck("a password hash is scrypt with its parameters beside it",
        seeded_hash.startswith("scrypt$n=") and seeded_hash.count("$") == 3,
        seeded_hash.split("$")[1])
+
+    # -- the password policy, on the server, on every path that sets one ----
+    from catreview.accounts import (PASSWORD_MIN, password_problem,
+                                    password_score)
+    ck("the minimum length is at least twelve characters", PASSWORD_MIN >= 12,
+       PASSWORD_MIN)
+    weak = {
+        "eleven chars": "abcdefghijk",
+        "a breach-list favourite": "passwordpassword",
+        "the same one leeted with a year on it": "P@ssw0rd2026",
+        "a keyboard walk": "qwertyuiopasdf",
+        "all digits": "195819581958",
+        "one character repeated": "aaaaaaaaaaaaaa",
+        "a dictionary word with digits": "Adm1n1strator!",
+        "the site's own name": "catreview-longpw",
+    }
+    ck("weak passwords are refused with a reason",
+       all(password_problem(v) for v in weak.values()),
+       [k for k, v in weak.items() if not password_problem(v)])
+    ck("the username is refused inside a password, punctuation and all",
+       password_problem("MonicaLasky2026", username="monica.lasky") is not None)
+    strong = ("marmalade dovetail spanner", "wharf-Quilt-9-badger",
+              "correct-horse-battery")
+    ck("a real passphrase is accepted",
+       all(password_problem(v) is None for v in strong),
+       [v for v in strong if password_problem(v)])
+    ck("the strength meter scores a refused password zero",
+       password_score("passwordpassword") == 0 and password_score(strong[0]) >= 3)
+
+    # every path that can set a password, not just the signup form
+    ck("create_user enforces the policy",
+       _raises(lambda: astore.create_user("policyA", "shortpw"), AccountError))
+    ck("set_password enforces the policy",
+       _raises(lambda: astore.set_password(boss["id"], "passwordpassword"),
+               AccountError))
+    _inv_tok, _ = astore.create_invite(boss["id"], role="member",
+                                       actor_role="owner")
+    ck("redeeming an invitation enforces the policy",
+       _raises(lambda: astore.redeem_invite(_inv_tok, "policyB", "qwertyuiopas"),
+               AccountError))
+    ck("and the invitation still works with a good password",
+       astore.redeem_invite(_inv_tok, "policyB",
+                            "thicket-Vellum-4-oyster")["username"] == "policyB")
 
     for f in (str(acfg.accounts_db), str(acfg.session_key_path)):
         pass
