@@ -396,6 +396,31 @@ def run(root=None, keep=False, bind_port=None):
     ck("image roots are reported for diagnosis",
        "image_roots" in roots and "unreachable" in roots, sorted(roots))
 
+    # -- the picture routes are not a file-read primitive -------------------
+    # The project root is an image root, so before the deny list existed every
+    # one of these was an allowed path and only the absence of a task row
+    # pointing at it kept it off the wire.
+    ck("the accounts database is not a servable path",
+       not cfg.path_allowed(str(cfg.accounts_db)), str(cfg.accounts_db))
+    ck("nor is the session signing key",
+       not cfg.path_allowed(str(cfg.session_key_path)))
+    ck("nor the annotation database or its journal",
+       not cfg.path_allowed(str(cfg.db_path))
+       and not cfg.path_allowed(str(cfg.journal_path)))
+    ck("nor the source tree",
+       not cfg.path_allowed(str(Path(cfg.root) / "dashboard" / "catreview" / "auth.py")))
+    ck("a deny wins even when the name ends in .jpg",
+       not cfg.path_allowed(str(Path(cfg.auth_dir) / "x.jpg")))
+    ck("and traversal back out of an allowed root is refused",
+       not cfg.path_allowed(str(Path(cfg.queue_dir) / ".." / "auth" / "accounts.sqlite")))
+    ck("a non-image extension is refused wherever it sits",
+       not cfg.path_allowed(str(Path(cfg.queue_dir) / "notes.txt")))
+    _live = store.conn().execute(
+        "SELECT frame_path FROM tasks WHERE frame_path IS NOT NULL LIMIT 1").fetchone()
+    ck("the real pictures are still served",
+       bool(_live) and cfg.path_allowed(_live["frame_path"]),
+       _live["frame_path"] if _live else "no task rows")
+
     too_many = cl.post("/api/label_batch", json={
         "items": [{"cand_id": "x%d" % i, "label": "cat"} for i in range(201)],
         "annotator": "grid"})
