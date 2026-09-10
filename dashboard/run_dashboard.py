@@ -10,6 +10,7 @@
     export           write verified parquet + YOLO layout + crop layout
     stats            print progress
     recover-journal  replay the fsynced JSONL journal into the DB
+    audit-passwords  which accounts fail today's password policy
     selftest         end-to-end check against a synthetic queue
 
 Completely separate from the street_dogs_mp dashboard (own DB, own port
@@ -172,6 +173,71 @@ def cmd_seed_admin(a):
           % (u["username"], u["role"]))
 
 
+def cmd_audit_passwords(a):
+    """Which accounts would fail today's password policy.
+
+    A stored hash does not say how long the password behind it is, so the only
+    honest answers are: whether the *hash* is current, and whether the password
+    is one of the guesses this policy now refuses. The second is answered the
+    only way it can be -- by deriving the candidates against that account's own
+    salt -- which is why it is a deliberate command and not something a request
+    can trigger.
+
+    Run it against your own dashboard. It reads accounts.sqlite and writes
+    nothing.
+    """
+    from catreview.accounts import (COMMON_PASSWORDS, PASSWORD_MIN,
+                                    needs_rehash, password_problem, verify_hash)
+    store = _accounts(a)
+    users = store.list_users()
+    print("%d account(s) in %s\n" % (len(users), _cfg(a).accounts_db))
+    # the guesses worth spending a scrypt derivation on, per account
+    seeds = sorted(COMMON_PASSWORDS)
+    weak_found = []
+    for u in users:
+        name = u["username"]
+        cands = list(seeds)
+        for pat in ("%s", "%s123", "%s1234", "%s2025", "%s2026", "%s!", "%s.",
+                    "%s%s"):
+            try:
+                cands.append(pat % ((name,) * pat.count("%s")))
+            except TypeError:
+                pass
+        cands += ["catreview", "streetcats", "changeme", "letmein",
+                  "catreview2026", "streetcats2026"]
+        hit = None
+        for c in cands:
+            if verify_hash(u["pw_hash"], c):
+                hit = c
+                break
+        stale = needs_rehash(u["pw_hash"])
+        algo = (u["pw_hash"] or "").split("$")[0]
+        flags = []
+        if hit:
+            flags.append("GUESSED: the password is a known-weak one")
+            weak_found.append(name)
+        if stale:
+            flags.append("hash parameters are behind current_params()")
+        if u["role"] in ("owner", "admin"):
+            flags.append("administrator: no second factor is available")
+        print("  %-20s %-7s %-9s %s" % (name, u["role"],
+                                        "active" if u["active"] else "disabled", algo))
+        for f in flags:
+            print("      ! %s" % f)
+        if not flags:
+            print("      no weakness found by this check")
+    print("""
+What this check can and cannot say:
+  * It CANNOT tell you the length of an existing password. If an account was
+    created when the minimum was 10, it may still be a 10-character password;
+    the only way to bring it under the %d-character rule is to change it.
+  * A password is re-checked against the policy only when it is next set, so
+    `run_dashboard.py passwd <name>` is what applies the new rules to an
+    existing account.""" % PASSWORD_MIN)
+    if weak_found:
+        raise SystemExit("weak password(s) found: %s" % ", ".join(weak_found))
+
+
 def cmd_selftest(a):
     from tools.selftest import run
     raise SystemExit(0 if run(root=a.root, keep=a.keep, bind_port=a.bind_port) else 1)
@@ -231,6 +297,10 @@ def main(argv=None):
     s.add_argument("--from-user", default=None,
                    help="the username in that database, if it differs")
     s.set_defaults(func=cmd_seed_admin)
+
+    s = sub.add_parser("audit-passwords",
+                       help="which accounts fail today's password policy")
+    s.set_defaults(func=cmd_audit_passwords)
 
     s = sub.add_parser("selftest")
     s.add_argument("--keep", action="store_true")
