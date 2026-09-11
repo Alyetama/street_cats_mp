@@ -33,6 +33,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     cfg = cfg or Config()
     cfg.ensure_dirs()
     app = Flask(__name__, template_folder="templates", static_folder="static")
+    # A request body is read into memory before any view sees it. Unset, Flask
+    # has no ceiling at all, so one signed-in reviewer posting a large JSON
+    # body is an out-of-memory condition for everyone. The largest legitimate
+    # body here is a 200-item label_batch, which is a few hundred kilobytes.
+    app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
     app.config["CATDASH"] = cfg
     store = LabelStore(cfg.db_path, cfg.journal_path)
     rend = Renderer(cfg)
@@ -45,6 +50,60 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     # turns it on.
     accounts = Accounts(cfg.accounts_db) if require_login else None
     app.config["ACCOUNTS"] = accounts
+
+    # ---- per-account write budget ----------------------------------------
+    # Nothing bounded how fast one account could write. put_label is a durable
+    # write each (BEGIN IMMEDIATE, fsync, a journal line), and label_batch does
+    # 200 per request, so a signed-in reviewer could stamp a fabricated label
+    # on every candidate in the corpus in well under a minute -- the ownership
+    # check added elsewhere stops them destroying ANOTHER reviewer's work, but
+    # not filling the unlabelled remainder with noise.
+    #
+    # A token bucket per account, in process. Deliberately far above human
+    # speed: grid triage is a real tool for sweeping 48 crops at a time and a
+    # fast reviewer doing sweeps back to back must never meet this. It bounds
+    # the damage a script can do in a minute, which is the point.
+    # CATDASH_WRITE_PER_MIN raises or lowers it; the burst is twice a minute's
+    # worth, so a reviewer who has been reading for a while can still empty a
+    # held page in one go.
+    WRITE_PER_MIN_DEFAULT = 600.0
+    ENV_WRITE_PER_MIN = "CATDASH_WRITE_PER_MIN"
+    _buckets = {}
+    _bucket_lock = __import__("threading").Lock()
+
+    def _write_per_min():
+        try:
+            v = float(os.environ.get(ENV_WRITE_PER_MIN, "") or WRITE_PER_MIN_DEFAULT)
+        except (TypeError, ValueError):
+            return WRITE_PER_MIN_DEFAULT
+        return max(1.0, v)
+
+    def _spend(actor, n=1):
+        """Take n tokens for `actor`. False when the bucket is empty."""
+        per_min = _write_per_min()
+        WRITE_BURST = 2.0 * per_min
+        WRITE_REFILL = per_min / 60.0
+        now = time.time()
+        with _bucket_lock:
+            have, when = _buckets.get(actor, (WRITE_BURST, now))
+            have = min(WRITE_BURST, have + (now - when) * WRITE_REFILL)
+            if have < n:
+                _buckets[actor] = (have, now)
+                return False
+            if len(_buckets) > 10000:
+                _buckets.clear()
+            _buckets[actor] = (have - n, now)
+            return True
+
+    def _too_fast(n=1):
+        """A 429, or None. Staff are metered too: a runaway script is a
+        runaway script whoever is signed in to it."""
+        if _spend(who(), n):
+            return None
+        return jsonify(
+            ok=False,
+            error="That is more writes than this account is allowed in a "
+                  "minute. Wait a moment and try again."), 429
 
     def _int(value, default, lo=None, hi=None):
         """A query parameter is whatever the caller typed. int('abc') raised
@@ -421,6 +480,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         b = request.get_json(force=True, silent=True)
         if not isinstance(b, dict):
             return jsonify(ok=False, error="a JSON object is required"), 400
+        slow = _too_fast()
+        if slow:
+            return slow
         task = store.get_task(b.get("cand_id", ""))
         clash = _may_overwrite(b.get("cand_id", ""), who())
         if clash:
@@ -487,6 +549,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         if not all(isinstance(it, dict) for it in items):
             return jsonify(ok=False,
                            error="every item must be an object with cand_id and label"), 400
+        slow = _too_fast(len(items))
+        if slow:
+            return slow
         a = who()
         note = b.get("note") or ("grid triage, batch of %d" % len(items))
         saved, failed = [], []
@@ -522,6 +587,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         """
         b = request.get_json(silent=True) or {}
         ids = _id_list(b.get("cand_ids"))[:BATCH_MAX]
+        slow = _too_fast(len(ids) or 1)
+        if slow:
+            return slow
         a = who()
         # same rule as a single withdrawal: a sweep may only take back its own
         refused = []
@@ -559,6 +627,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             return jsonify(ok=False, error="cand_id or cand_ids required"), 400
         if len(cands) > BATCH_MAX:
             return jsonify(ok=False, error="at most %d deferrals at once" % BATCH_MAX), 400
+        slow = _too_fast(len(cands))
+        if slow:
+            return slow
         a = who()
         for c in cands:
             store.skip(c, a)
@@ -669,6 +740,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/label/<cand_id>", methods=["DELETE"])
     def api_label_delete(cand_id):
+        slow = _too_fast()
+        if slow:
+            return slow
         _, refusal = _may_withdraw(cand_id)
         if refusal:
             return refusal
@@ -680,6 +754,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/undo", methods=["POST"])
     def api_undo():
+        slow = _too_fast()
+        if slow:
+            return slow
         b = request.get_json(silent=True) or {}
         a = who()
         # scoped to the page the reviewer is on: `z` in crop review must not

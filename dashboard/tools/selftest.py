@@ -1212,6 +1212,41 @@ def run(root=None, keep=False, bind_port=None):
        astore.by_id(m1["id"])["session_epoch"] > before_epoch,
        "%s -> %s" % (before_epoch, astore.by_id(m1["id"])["session_epoch"]))
 
+    # ---- one account cannot write as fast as it likes ----
+    # The real budget is 600 rows a minute, far above human speed; the env var
+    # is turned down here so the check can actually reach it.
+    _rcl, _rtok = _signin("secmember", "gentle-meadow-71")
+    _mine = [t["cand_id"] for t in
+             _rcl.get("/api/next?task_type=crop_label&n=4").get_json()["tasks"]]
+    os.environ["CATDASH_WRITE_PER_MIN"] = "5"
+    try:
+        _codes = [_rcl.post("/api/label",
+                            json={"cand_id": _mine[0], "label": "cat"},
+                            headers={"X-CSRF-Token": _rtok}).status_code
+                  for _ in range(24)]
+        ck("a write budget stops one account writing without limit",
+           429 in _codes, _codes[:14])
+        ck("and the first writes went through",
+           _codes[0] == 200 and _codes.count(200) >= 5, _codes.count(200))
+        ck("a reader is not throttled by a writer's budget",
+           _rcl.get("/api/next?task_type=crop_label&n=1").status_code == 200)
+    finally:
+        os.environ.pop("CATDASH_WRITE_PER_MIN", None)
+    _bcl, _btok = _signin("secother", "amber-lantern-88")
+    ck("and an ordinary sweep at the real budget is nowhere near it",
+       _bcl.post("/api/label_batch",
+                 json={"items": [{"cand_id": c_, "label": "cat"}
+                                 for c_ in _mine[1:]]},
+                 headers={"X-CSRF-Token": _btok}).status_code == 200)
+
+    # a body no view should ever be asked to hold
+    ck("an oversized request body is refused, not read into memory",
+       _rcl.post("/api/label",
+                 data=b'{"cand_id":"x","label":"cat","note":"' + b"a" * (9 * 1024 * 1024)
+                      + b'"}',
+                 content_type="application/json",
+                 headers={"X-CSRF-Token": _rtok}).status_code in (400, 413))
+
     # ---- signing out is a POST, and a guarded one ----
     _lcl2, _ltok2 = _signin("secother", "amber-lantern-88")
     _ep0 = astore.by_name("secother")["session_epoch"]

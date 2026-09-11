@@ -731,10 +731,20 @@ class LabelStore:
             raise ValueError("crop_box has negative coordinates")
         return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
 
+    # What a single annotation may carry. Nothing validated the size of the
+    # free-text note or the length of the box list, so one POST could store a
+    # megabyte of text and a hundred thousand boxes -- and put_label writes an
+    # fsynced journal line per call, so the file grew by whatever was sent.
+    # A frame with more than this many animals in it is not a labelling task.
+    NOTE_MAX = 2000
+    BOXES_MAX = 500
+
     @staticmethod
     def validate(label, boxes, task_type):
         if label not in LABEL_VOCAB:
             raise ValueError("label %r not in vocabulary %s" % (label, list(LABEL_VOCAB)))
+        if boxes is not None and len(boxes) > LabelStore.BOXES_MAX:
+            raise ValueError("at most %d boxes on one frame" % LabelStore.BOXES_MAX)
         if task_type == "frame_boxes":
             if boxes is None:
                 raise ValueError("frame_boxes task requires a boxes list (use [] for 'no animals')")
@@ -754,6 +764,10 @@ class LabelStore:
         task = self.get_task(cand_id)
         if task is None:
             raise KeyError("unknown cand_id %r" % cand_id)
+        if note is not None:
+            note = str(note)[:self.NOTE_MAX]
+        if view_used is not None:
+            view_used = str(view_used)[:64]
         self.validate(label, boxes, task["task_type"])
         crop_box = self.validate_crop_box(crop_box, task)
         boxes_json = json.dumps(boxes, separators=(",", ":")) if boxes is not None else None
