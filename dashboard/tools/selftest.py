@@ -301,6 +301,64 @@ def run(root=None, keep=False, bind_port=None):
                      if h.lower() not in _css})
     ck("no script paints in a colour the theme no longer has", not _stale, _stale)
 
+    # ---- narrowing the crop queue ----
+    _fo = cl.get("/api/filter_options?task_type=crop_label").get_json()
+    ck("the filter panel is offered real values with counts",
+       all(k in _fo for k in ("camera_type", "iso3", "llm_verdict", "ranges"))
+       and all("value" in r_ and "n" in r_ for r_ in _fo["camera_type"]),
+       sorted(_fo))
+    ck("and the numeric ranges the sliders need",
+       _fo["ranges"]["box_hi"] is not None and _fo["ranges"]["sig_hi"] is not None,
+       _fo["ranges"])
+
+    _cam = _fo["camera_type"][0]["value"] if _fo["camera_type"] else None
+    if _cam:
+        _r = cl.get("/api/next?task_type=crop_label&n=8&annotator=filt"
+                    "&camera_type=" + _cam).get_json()
+        ck("a filter narrows the queue to candidates that match it",
+           _r["tasks"] and all(t_["camera_type"] == _cam for t_ in _r["tasks"]),
+           [t_["camera_type"] for t_ in _r["tasks"]][:4])
+        ck("and the reply states how many still match, so the readout is honest",
+           isinstance(_r["stats"].get("n_matching"), int), _r["stats"].get("n_matching"))
+        ck("an unfiltered reply does not claim a filtered denominator",
+           "n_matching" not in cl.get("/api/next?task_type=crop_label&n=1"
+                                      "&annotator=filt2").get_json()["stats"])
+    _bx = cl.get("/api/next?task_type=crop_label&n=8&annotator=filt3"
+                 "&min_box=60").get_json()["tasks"]
+    ck("a size floor keeps unjudgeably small crops out of the queue",
+       all((t_["box_px"] or 0) >= 60 for t_ in _bx), [t_["box_px"] for t_ in _bx][:4])
+
+    # the filter values reach SQL as bound parameters and the KEYS are matched
+    # against a table, so neither a value nor a column name can be injected
+    _inj = [("camera_type=' OR 1=1--", 0),
+            ("iso3=%27%20UNION%20SELECT%20pw_hash%20FROM%20users--", 0)]
+    for _q, _want in _inj:
+        _ir = cl.get("/api/next?task_type=crop_label&n=5&annotator=inj&" + _q)
+        ck("a filter value cannot break out of its placeholder (%s)" % _q[:18],
+           _ir.status_code == 200 and len(_ir.get_json()["tasks"]) == _want,
+           "%s %s" % (_ir.status_code, len(_ir.get_json()["tasks"])))
+    ck("an unknown filter key is ignored rather than reaching a column name",
+       len(cl.get("/api/next?task_type=crop_label&n=3&annotator=inj2"
+                  "&pw_hash=x&bogus=1").get_json()["tasks"]) == 3)
+    for _q in ("min_box=abc", "min_siglip=NaN", "min_siglip=1e9", "is_pano=7"):
+        ck("junk in %s degrades instead of erroring" % _q.split("=")[0],
+           cl.get("/api/next?task_type=crop_label&n=2&annotator=junk&"
+                  + _q).status_code == 200)
+
+    # selection on the machine's own verdict is recorded, because the study
+    # reports human-automated agreement and this selects on the measured thing
+    _cjs = (_js / "crop_review.js").read_text(encoding="utf-8")
+    ck("choosing by automated evidence stamps the label with the filter used",
+       "AUTO_KEYS" in _cjs and "selected under automated-evidence filter" in _cjs
+       and "note: filterNote()" in _cjs)
+    _tpl_dir = Path(__file__).resolve().parent.parent / "catreview" / "templates"
+    # whitespace-collapsed: the sentence wraps across lines in the template
+    _rv = " ".join((_tpl_dir / "review.html").read_text(encoding="utf-8").split())
+    ck("and the reviewer is told why that matters",
+       "selects on the very thing being measured" in _rv)
+    ck("the filter lives in the URL, so a reload keeps it",
+       "history.replaceState" in _cjs and "FILTER_KEYS.forEach" in _cjs)
+
     # ---- the undo toast ----
     # The stacking and the five-second expiry are exercised directly against
     # common.js elsewhere; these keep the contract it depends on from drifting.

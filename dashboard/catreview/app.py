@@ -118,6 +118,42 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             n = min(hi, n)
         return n
 
+    # Filters a reviewer may narrow the crop queue with.
+    #
+    # Keys are matched against LabelStore.FILTERS, so a request cannot name a
+    # column; values are bound, never interpolated. The numeric ones are
+    # clamped rather than rejected, the same way every other query parameter
+    # here is, so a hand-typed URL degrades instead of 500ing.
+    TEXT_FILTERS = ("camera_type", "iso3", "stratum", "llm_verdict", "siglip_top1")
+    NUM_FILTERS = {"min_box": (0.0, 1e6), "max_box": (0.0, 1e6),
+                   "min_siglip": (0.0, 1.0), "max_siglip": (0.0, 1.0),
+                   "min_llm_conf": (0.0, 1.0)}
+
+    def _filters(src=None):
+        """The active filters, from the query string or a JSON body."""
+        get = (src.get if isinstance(src, dict)
+               else lambda k, d=None: request.args.get(k, d))
+        out = {}
+        for k in TEXT_FILTERS:
+            v = get(k)
+            if isinstance(v, str) and v and v != "all":
+                out[k] = v[:64]
+        v = get("is_pano")
+        if v in ("0", "1", 0, 1):
+            out["is_pano"] = int(v)
+        for k, (lo, hi) in NUM_FILTERS.items():
+            v = get(k)
+            if v is None or v == "":
+                continue
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            if f != f:                      # NaN never compares true anyway
+                continue
+            out[k] = max(lo, min(hi, f))
+        return out
+
     def _id_list(value, field="cand_ids"):
         """A list of candidate ids, or a 400.
 
@@ -362,6 +398,15 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                      dogs_dashboard_port=DOGS_DASHBOARD_PORT)
         return jsonify(d)
 
+    @app.route("/api/filter_options")
+    def api_filter_options():
+        """Values the reviewer can narrow by, with how many candidates each
+        still has waiting. The counts are the point: an option that would leave
+        the page blank is better shown as empty than discovered by picking it."""
+        return jsonify(store.filter_options(
+            task_type=request.args.get("task_type", "crop_label"),
+            queue=request.args.get("queue")))
+
     @app.route("/api/queues")
     def api_queues():
         return jsonify(queues=public_queues())
@@ -472,7 +517,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     def _batch(queue, task_type, source_pool, annotator, n, exclude=None,
                include_skipped=False, lease_head=True, lease_all=False,
-               thumbs=False):
+               thumbs=False, filters=None):
         # grid triage shows neither has_crop_file nor frame_exists, and those
         # two fields are a stat() each on a spinning image drive -- 120 of them
         # for a sixty-tile page, none of which is displayed
@@ -484,7 +529,8 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                                lease_n=None if lease_all else 1, queue=queue,
                                task_type=task_type, source_pool=source_pool,
                                limit=n, exclude=exclude,
-                               include_skipped=include_skipped)
+                               include_skipped=include_skipped,
+                               filters=filters)
         if ts:
             if thumbs:
                 rend.prefetch(ts, crop_size=cfg.grid_thumb_px, context=False)
@@ -498,18 +544,27 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         a = who()
         q = request.args.get("queue")
         ex = [c for c in (request.args.get("exclude") or "").split(",") if c]
+        f = _filters()
         tasks = _batch(q, request.args.get("task_type"),
                        request.args.get("source_pool"), a, n, exclude=ex,
                        include_skipped=request.args.get("include_skipped") in ("1", "true"),
                        lease_all=request.args.get("lease_all") in ("1", "true"),
-                       thumbs=request.args.get("thumbs") in ("1", "true"))
+                       thumbs=request.args.get("thumbs") in ("1", "true"),
+                       filters=f)
         # full stats only when asked: the five aggregates are the slow part
         # same scope as the counts every later request returns, or the review
         # page's denominator changes the moment the first label is written
         tt = request.args.get("task_type")
         st = (store.stats(q, tt) if request.args.get("full_stats") in ("1", "true")
               else store.counts(q, tt, a))
-        return jsonify(tasks=tasks, stats=st)
+        # the denominator for the queue the reviewer is actually looking at:
+        # "16,253 remaining" beside a filter that matches nine is a lie
+        if f:
+            st = dict(st)
+            st["n_matching"] = store.match_count(
+                queue=q, task_type=tt, annotator=a,
+                source_pool=request.args.get("source_pool"), filters=f)
+        return jsonify(tasks=tasks, stats=st, filters=f)
 
     @app.route("/api/task/<cand_id>")
     def api_task(cand_id):
@@ -568,7 +623,8 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         want = _int(b.get("refill"), 0, lo=0, hi=BATCH_MAX)
         ex = _id_list(b.get("exclude"), "exclude")
         nxt = _batch(b.get("queue"), b.get("task_type"), b.get("source_pool"),
-                     rec["annotator"], want, exclude=ex) if want > 0 else []
+                     rec["annotator"], want, exclude=ex,
+                     filters=_filters(b)) if want > 0 else []
         return jsonify(ok=True, saved=rec, tasks=nxt,
                        stats=store.counts(b.get("queue"), b.get("task_type"),
                                           rec["annotator"]))
@@ -698,7 +754,8 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         nxt = _batch(b.get("queue"), b.get("task_type"), b.get("source_pool"),
                      a, want, exclude=ex,
                      lease_all=bool(b.get("lease_all")),
-                     thumbs=bool(b.get("lease_all"))) if want > 0 else []
+                     thumbs=bool(b.get("lease_all")),
+                     filters=_filters(b)) if want > 0 else []
         return jsonify(ok=True, skipped=cands[0], skipped_ids=cands, tasks=nxt,
                        stats=store.counts(b.get("queue"), b.get("task_type"), a))
 

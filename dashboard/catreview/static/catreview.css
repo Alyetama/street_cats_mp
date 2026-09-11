@@ -623,6 +623,16 @@ dl.kv dd{
 /* A toast that carries an action. The button sits on the same baseline as the
    sentence rather than under it, so the toast stays one row tall and a stack
    of them is still a column somebody can read. */
+/* the filter panel: a stack of labelled controls, tight enough that the whole
+   set is visible beside the picture rather than scrolled past it */
+#filters .micro{display:block;margin:10px 0 3px}
+#filters .gateinput{width:100%}
+#filters .sh{display:flex;align-items:center}
+#filters details{margin-top:12px;border-top:1px solid var(--line);padding-top:8px}
+#filters summary{cursor:pointer;color:var(--ink-2)}
+#filters summary:hover{color:var(--ink)}
+.note.warn{border-left:3px solid var(--acc);padding-left:9px;margin:8px 0 2px}
+
 .flash.act{display:flex;align-items:center;gap:12px}
 .flash.act .act-text{flex:1 1 auto}
 .flash.act .btn{flex:0 0 auto}

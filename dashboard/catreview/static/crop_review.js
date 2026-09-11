@@ -19,8 +19,50 @@ const KEYMAP = {
   c: 'cat', d: 'dog', o: 'other_animal', n: 'not_animal', u: 'unsure',
   '1': 'cat', '2': 'dog', '3': 'other_animal', '4': 'not_animal', '5': 'unsure'
 };
-const QUEUE = CR.qs('queue', 'all');
-const POOL = CR.qs('source_pool', null);
+let QUEUE = CR.qs('queue', 'all');
+let POOL = CR.qs('source_pool', null);
+
+/* ── narrowing the queue ───────────────────────────────────────────────── */
+// Held in the URL, not just in the page: a filtered queue is a thing a
+// reviewer comes back to and a thing a supervisor sends someone a link to, and
+// a reload that silently drops the filter hands them the wrong 16,000
+// candidates.
+const FILTER_KEYS = ['camera_type', 'iso3', 'stratum', 'siglip_top1',
+                     'llm_verdict', 'min_box', 'max_box', 'min_siglip',
+                     'max_siglip', 'min_llm_conf', 'is_pano'];
+// The ones that select on what the machine already decided. Labels written
+// while any of these is set carry a note saying so, because the study reports
+// human-automated agreement and this is selection on the measured variable.
+const AUTO_KEYS = ['llm_verdict', 'min_siglip', 'max_siglip', 'min_llm_conf',
+                   'siglip_top1'];
+const FILTERS = {};
+FILTER_KEYS.forEach(k => { const v = CR.qs(k, null); if (v) FILTERS[k] = v; });
+
+function activeFilters() {
+  const out = {};
+  Object.keys(FILTERS).forEach(k => {
+    if (FILTERS[k] !== null && FILTERS[k] !== '' && FILTERS[k] !== 'all') {
+      out[k] = FILTERS[k];
+    }
+  });
+  return out;
+}
+
+// added to a GET
+function withFilters(p) {
+  const a = activeFilters();
+  Object.keys(a).forEach(k => p.set(k, a[k]));
+  return p;
+}
+
+// the provenance note on anything labelled under an automated-evidence filter
+function filterNote() {
+  const a = activeFilters();
+  const auto = Object.keys(a).filter(k => AUTO_KEYS.includes(k));
+  if (!auto.length) return undefined;
+  return 'selected under automated-evidence filter: ' +
+    auto.map(k => k + '=' + a[k]).join(', ');
+}
 const BUF_TARGET = 12;      // held client-side so a label never waits on a fetch
 const BUF_LOW = 5;          // refill below this
 const PREFETCH_CONTEXT = 2; // warm the slower context view for the next few
@@ -275,6 +317,7 @@ async function refillOnce() {
     n: String(BUF_TARGET), annotator: CR.annotator()
   });
   if (POOL) p.set('source_pool', POOL);
+  withFilters(p);
   const ex = ids().concat([...seen].slice(-200));
   if (ex.length) p.set('exclude', ex.join(','));
   const j = await CR.api('/api/next?' + p.toString());
@@ -298,8 +341,123 @@ async function loadNext() {
     n: String(BUF_TARGET), annotator: CR.annotator(), full_stats: '1'
   });
   if (POOL) p.set('source_pool', POOL);
+  withFilters(p);
   const j = await CR.api('/api/next?' + p.toString());
   buf = []; absorb(j.tasks); setStats(j.stats); render();
+  paintCount(j.stats);
+}
+
+/* ── the filter panel ──────────────────────────────────────────────────── */
+// charts.js is not loaded on this page, so CH.fmt is not available here.
+function num(n) {
+  return Number(n || 0).toLocaleString();
+}
+
+function fill(sel, rows, current, anyLabel) {
+  if (!sel) return;
+  sel.innerHTML = '';
+  const any = document.createElement('option');
+  any.value = 'all';
+  any.textContent = anyLabel || 'any';
+  sel.appendChild(any);
+  (rows || []).forEach(r => {
+    const o = document.createElement('option');
+    // null is a real answer here: 12,839 candidates were never adjudicated,
+    // and "not scored yet" is a set a reviewer legitimately wants
+    o.value = r.value === null ? '__none__' : String(r.value);
+    o.textContent = (r.value === null ? 'not scored' : String(r.value)) +
+                    '  (' + num(r.n) + ')';
+    sel.appendChild(o);
+  });
+  sel.value = current || 'all';
+  if (sel.value !== (current || 'all')) sel.value = 'all';   // stale option
+}
+
+function paintCount(stats) {
+  const el = $('f-count');
+  if (!el || !$('f-clear')) return;
+  const a = activeFilters();
+  const n = Object.keys(a).length;
+  $('f-clear').hidden = !n;
+  if (!n) { el.textContent = 'Every candidate in this queue.'; return; }
+  const m = stats && stats.n_matching;
+  el.textContent = (m === undefined || m === null)
+    ? n + (n === 1 ? ' filter active.' : ' filters active.')
+    : num(m) + (m === 1 ? ' candidate matches' : ' candidates match') +
+      ' · ' + n + (n === 1 ? ' filter' : ' filters');
+}
+
+// The filter is in the URL, so a reload and a shared link both keep it.
+// replaceState, not pushState: narrowing the queue is not a page the back
+// button should have to walk back through candidate by candidate.
+function syncUrl() {
+  const p = new URLSearchParams();
+  if (QUEUE && QUEUE !== 'all') p.set('queue', QUEUE);
+  if (POOL) p.set('source_pool', POOL);
+  const a = activeFilters();
+  Object.keys(a).forEach(k => p.set(k, a[k]));
+  const q = p.toString();
+  history.replaceState(null, '', location.pathname + (q ? '?' + q : ''));
+}
+
+async function onFilterChange(key, value) {
+  if (key === 'queue') { QUEUE = value || 'all'; }
+  else if (key === 'source_pool') { POOL = (value && value !== 'all') ? value : null; }
+  else if (!value || value === 'all' || value === '') { delete FILTERS[key]; }
+  else { FILTERS[key] = value; }
+  syncUrl();
+  seen.clear();                 // a different queue is not the same "already shown"
+  buf = [];
+  try { await loadNext(); } catch (e) { if (feed) feed(); }
+  if (key === 'queue') loadFilterOptions();   // the counts are queue-scoped
+  paintCount(lastStats);
+}
+
+async function loadFilterOptions() {
+  let o;
+  try {
+    o = await CR.api('/api/filter_options?task_type=crop_label&queue=' +
+                     encodeURIComponent(QUEUE || 'all'));
+  } catch (e) { return; }                     // the panel is an aid, not the page
+  fill($('f-queue'), o.queue_name, QUEUE, 'all queues');
+  fill($('f-pool'), o.source_pool, POOL, 'any pool');
+  fill($('f-cam'), o.camera_type, FILTERS.camera_type);
+  fill($('f-iso'), o.iso3, FILTERS.iso3);
+  fill($('f-llm'), o.llm_verdict, FILTERS.llm_verdict);
+  const r = o.ranges || {};
+  const box = $('f-box');
+  if (box && r.box_hi) {
+    box.max = String(Math.ceil(r.box_hi));
+    box.title = 'Boxes in this queue run from ' + Math.floor(r.box_lo) + ' to ' +
+                Math.ceil(r.box_hi) + ' px. ' + box.title.trim();
+  }
+  if (FILTERS.min_box) box.value = FILTERS.min_box;
+  if (FILTERS.min_siglip) $('f-sig').value = FILTERS.min_siglip;
+  // an automated filter arriving from a link should not be hidden in a
+  // collapsed section the reviewer never opens
+  if (Object.keys(activeFilters()).some(k => AUTO_KEYS.includes(k))) {
+    $('f-adv').open = true;
+  }
+  paintCount(lastStats);
+}
+
+function wireFilters() {
+  // The panel is an aid. A page served without it must still review.
+  if (!$('filters') || !$('f-clear')) return;
+  document.querySelectorAll('#filters [data-filter]').forEach(el => {
+    const key = el.dataset.filter;
+    const ev = el.tagName === 'SELECT' ? 'change' : 'change';
+    el.addEventListener(ev, () => onFilterChange(key, el.value));
+  });
+  $('f-clear').addEventListener('click', () => {
+    FILTER_KEYS.forEach(k => delete FILTERS[k]);
+    document.querySelectorAll('#filters [data-filter]').forEach(el => {
+      if (el.tagName === 'SELECT') { if (!['queue', 'source_pool'].includes(el.dataset.filter)) el.value = 'all'; }
+      else el.value = '';
+    });
+    onFilterChange('__cleared__', null);
+  });
+  loadFilterOptions();
 }
 
 /* ── writes ────────────────────────────────────────────────────────────── */
@@ -323,7 +481,9 @@ function submit(label) {
     duration_ms: dur, view_used: viewUsed, queue: QUEUE,
     task_type: 'crop_label', source_pool: POOL || undefined,
     crop_box: t.crop_box || undefined,
-    refill: need, exclude: ids()
+    note: filterNote(),
+    refill: need, exclude: ids(),
+    ...activeFilters()
   })
     .then(j => {
       absorb(j.tasks); setStats(j.stats); if (!cur()) render();
@@ -357,7 +517,8 @@ function skip() {
     cand_id: t.cand_id, annotator: CR.annotator(),
     queue: QUEUE, task_type: 'crop_label',
     source_pool: POOL || undefined,
-    refill: need, exclude: ids()
+    refill: need, exclude: ids(),
+    ...activeFilters()
   })
     .then(j => { absorb(j.tasks); setStats(j.stats); if (!cur()) render(); })
     .catch(e => { CR.flash('Skip not recorded: ' + e.message, 4000, true); })
@@ -943,6 +1104,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // an empty well that reads as "there is nothing left to review". Topping up
   // a buffer that still holds work must not throw the reviewer onto a
   // different candidate, so only an empty buffer reloads the queue.
+  wireFilters();
+
   feed = CR.watchdog(() => (buf.length ? refillOnce() : loadNext()),
                      { label: 'the review queue' });
   feed();

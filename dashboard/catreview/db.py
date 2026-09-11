@@ -341,9 +341,44 @@ class LabelStore:
             "FROM queues q ORDER BY q.queue_name")]
 
     # -- serving --------------------------------------------------------
+    # Filters the reviewer can narrow the queue with. Every one of them is
+    # applied as a BOUND parameter -- none of these names or values is ever
+    # interpolated into SQL, and the keys are matched against this table rather
+    # than taken from the request, so a caller cannot name a column.
+    #
+    #   name          column        test
+    FILTERS = {
+        "camera_type": ("t.camera_type", "="),
+        "iso3":        ("t.iso3", "="),
+        "stratum":     ("t.stratum", "="),
+        "llm_verdict": ("t.llm_verdict", "="),
+        "siglip_top1": ("t.siglip_top1", "="),
+        "is_pano":     ("t.is_pano", "="),
+        "min_box":     ("t.box_px", ">="),
+        "max_box":     ("t.box_px", "<="),
+        "min_siglip":  ("t.siglip_cat", ">="),
+        "max_siglip":  ("t.siglip_cat", "<="),
+        "min_llm_conf": ("t.llm_conf", ">="),
+    }
+
+    def _filter_sql(self, filters):
+        """(where fragments, args) for a validated filter dict."""
+        where, args = [], []
+        for key, value in sorted((filters or {}).items()):
+            spec = self.FILTERS.get(key)
+            if spec is None or value is None or value == "" or value == "all":
+                continue
+            col, op = spec
+            if value == "__none__":            # "the column is empty"
+                where.append("%s IS NULL" % col)
+                continue
+            where.append("%s %s ?" % (col, op))
+            args.append(value)
+        return where, args
+
     def next_tasks(self, queue=None, task_type=None, annotator=None, limit=1,
                    source_pool=None, respect_leases=True, exclude=None,
-                   include_skipped=False):
+                   include_skipped=False, filters=None):
         """Highest-priority not-yet-labelled tasks. Resuming a queue never
         re-serves a completed item.
 
@@ -368,6 +403,9 @@ class LabelStore:
         if not include_skipped:
             where.append("t.cand_id NOT IN (SELECT cand_id FROM skips WHERE annotator = ?)")
             args.append(annotator or "")
+        fw, fa = self._filter_sql(filters)
+        where += fw
+        args += fa
         exclude = [c for c in (exclude or []) if c]
         if exclude:
             where.append("t.cand_id NOT IN (%s)" % ",".join("?" * len(exclude)))
@@ -379,6 +417,60 @@ class LabelStore:
                " ORDER BY t.priority DESC, t.rank_in_queue ASC, t.cand_id ASC LIMIT ?")
         args.append(int(limit))
         return [dict(r) for r in self.conn().execute(sql, args)]
+
+    def match_count(self, queue=None, task_type=None, annotator=None,
+                    source_pool=None, filters=None, include_skipped=False):
+        """Unlabelled candidates a filter still leaves. The honest denominator
+        for a narrowed queue -- without it "12,000 remaining" sits next to a
+        filter that matches nine."""
+        where, args = ["l.cand_id IS NULL"], []
+        if queue and queue != "all":
+            where.append("t.queue_name = ?"); args.append(queue)
+        if task_type and task_type != "all":
+            where.append("t.task_type = ?"); args.append(task_type)
+        if source_pool and source_pool != "all":
+            where.append("t.source_pool = ?"); args.append(source_pool)
+        if not include_skipped:
+            where.append("t.cand_id NOT IN (SELECT cand_id FROM skips WHERE annotator = ?)")
+            args.append(annotator or "")
+        fw, fa = self._filter_sql(filters)
+        where += fw
+        args += fa
+        return self.conn().execute(
+            "SELECT COUNT(*) n FROM tasks t LEFT JOIN labels l ON l.cand_id = t.cand_id "
+            "WHERE " + " AND ".join(where), args).fetchone()["n"]
+
+    # Columns whose distinct values populate a dropdown, with the count of
+    # still-unlabelled candidates behind each. Counts matter: an option that
+    # would leave the reviewer with nothing is worth showing as empty rather
+    # than letting them pick it and meet a blank page.
+    OPTION_COLUMNS = ("queue_name", "source_pool", "camera_type", "iso3",
+                      "stratum", "llm_verdict", "siglip_top1")
+
+    def filter_options(self, task_type="crop_label", queue=None, limit=40):
+        out = {}
+        for col in self.OPTION_COLUMNS:
+            w, a = ["l.cand_id IS NULL"], []
+            if task_type and task_type != "all":
+                w.append("t.task_type = ?"); a.append(task_type)
+            if queue and queue != "all" and col != "queue_name":
+                w.append("t.queue_name = ?"); a.append(queue)
+            rows = self.conn().execute(
+                "SELECT t.%s AS v, COUNT(*) AS n FROM tasks t "
+                "LEFT JOIN labels l ON l.cand_id = t.cand_id "
+                "WHERE " % col + " AND ".join(w) +
+                " GROUP BY t.%s ORDER BY n DESC LIMIT ?" % col,
+                a + [int(limit)])
+            out[col] = [{"value": r["v"], "n": r["n"]} for r in rows]
+        # the numeric ranges, so a slider knows where to start and stop
+        r = self.conn().execute(
+            "SELECT MIN(t.box_px) box_lo, MAX(t.box_px) box_hi, "
+            "MIN(t.siglip_cat) sig_lo, MAX(t.siglip_cat) sig_hi "
+            "FROM tasks t LEFT JOIN labels l ON l.cand_id = t.cand_id "
+            "WHERE l.cand_id IS NULL AND t.task_type = ?", (task_type,)).fetchone()
+        out["ranges"] = {k: (round(r[k], 3) if r[k] is not None else None)
+                         for k in ("box_lo", "box_hi", "sig_lo", "sig_hi")}
+        return out
 
     def prune_tasks(self, queue_name, keep_cand_ids):
         """Drop tasks that the queue file no longer contains.

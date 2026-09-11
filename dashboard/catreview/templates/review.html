@@ -61,6 +61,47 @@
   </section>
 
   <aside class="rail">
+    <div class="panel" id="filters">
+      <div class="sh">narrow the queue
+        <span class="grow"></span>
+        <button class="btn ghost" id="f-clear" hidden>clear</button>
+      </div>
+      <p class="note" id="f-count">Every candidate in this queue.</p>
+
+      <label class="micro" for="f-queue">queue</label>
+      <select class="gateinput" id="f-queue" data-filter="queue"></select>
+
+      <label class="micro" for="f-pool">source pool</label>
+      <select class="gateinput" id="f-pool" data-filter="source_pool"></select>
+
+      <label class="micro" for="f-cam">camera</label>
+      <select class="gateinput" id="f-cam" data-filter="camera_type"></select>
+
+      <label class="micro" for="f-iso">country</label>
+      <select class="gateinput" id="f-iso" data-filter="iso3"></select>
+
+      <label class="micro" for="f-box">smallest box, in source pixels</label>
+      <input class="gateinput" id="f-box" data-filter="min_box" type="number"
+             min="0" step="5" placeholder="any"
+             title="A 9 px crop is not a judgeable picture. Set a floor and the
+                    queue stops handing you ones you cannot decide.">
+
+      <details id="f-adv">
+        <summary class="micro">filter on automated evidence</summary>
+        <p class="note warn">The study reports human–automated agreement. Choosing
+          which candidates to judge by what the machine already said selects on
+          the very thing being measured, so any label written under one of these
+          is recorded with the filter that was active.</p>
+
+        <label class="micro" for="f-llm">the model said</label>
+        <select class="gateinput" id="f-llm" data-filter="llm_verdict"></select>
+
+        <label class="micro" for="f-sig">SigLIP cat score at least</label>
+        <input class="gateinput" id="f-sig" data-filter="min_siglip" type="number"
+               min="0" max="1" step="0.05" placeholder="any">
+      </details>
+    </div>
+
     <div class="panel">
       <div class="sh">candidate</div>
       <dl id="meta" class="kv"></dl>
