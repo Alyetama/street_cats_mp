@@ -21,3 +21,4 @@ __pycache__/
 .env.*
 # a formatting bug once created directories named after a repr'd Config object
 <catreview.config.Config object at *
+backups/

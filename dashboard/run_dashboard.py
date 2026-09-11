@@ -10,6 +10,7 @@
     export           write verified parquet + YOLO layout + crop layout
     stats            print progress
     recover-journal  replay the fsynced JSONL journal into the DB
+    backup           verified copy of both databases
     audit-passwords  which accounts fail today's password policy
     selftest         end-to-end check against a synthetic queue
 
@@ -21,6 +22,7 @@ import json
 import os
 import sqlite3
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -220,6 +222,90 @@ def cmd_seed_admin(a):
           % (u["username"], u["role"]))
 
 
+def cmd_backup(a):
+    """A consistent, verified copy of both databases.
+
+    sqlite3's backup API, not `cp`: copying a WAL-mode database file while the
+    server is writing gives you a file whose -wal you did not take, which is a
+    torn copy that may or may not open. The backup API walks the pages under a
+    read lock and produces a standalone file.
+
+    Every copy is opened afterwards and asked for PRAGMA integrity_check. A
+    backup nobody has read back is a belief, not a backup.
+    """
+    import datetime
+    cfg = _cfg(a)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = Path(a.out or (cfg.root / "backups")) / stamp
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(dest.parent, 0o700)
+        os.chmod(dest, 0o700)
+    except OSError:
+        pass
+
+    report = {"at": stamp, "dir": str(dest), "files": []}
+    sources = [("labels.sqlite", cfg.db_path, 0o640),
+               ("accounts.sqlite", cfg.accounts_db, 0o600)]
+    failed = []
+    for name, src, mode in sources:
+        if not os.path.exists(str(src)):
+            report["files"].append({"name": name, "skipped": "not present"})
+            continue
+        out = dest / name
+        con = sqlite3.connect("file:%s?mode=ro" % src, uri=True)
+        try:
+            tgt = sqlite3.connect(str(out))
+            try:
+                con.backup(tgt)
+            finally:
+                tgt.close()
+        finally:
+            con.close()
+        os.chmod(str(out), mode)
+        # read it back: the only thing that makes this a backup
+        chk = sqlite3.connect("file:%s?mode=ro" % out, uri=True)
+        try:
+            ok = chk.execute("PRAGMA integrity_check").fetchone()[0]
+            n = None
+            try:
+                n = chk.execute("SELECT COUNT(*) FROM %s"
+                                % ("labels" if name.startswith("labels") else "users")
+                                ).fetchone()[0]
+            except sqlite3.Error:
+                pass
+        finally:
+            chk.close()
+        if ok != "ok":
+            failed.append("%s: integrity_check said %r" % (name, ok))
+        report["files"].append({"name": name, "path": str(out),
+                                "bytes": os.path.getsize(str(out)),
+                                "integrity_check": ok, "rows": n,
+                                "mode": oct(mode)})
+
+    # the journal is the replay log; it is small and it is what recover-journal
+    # reads, so it travels with the database rather than beside it
+    if cfg.journal_path and os.path.exists(str(cfg.journal_path)):
+        import shutil as _sh
+        jdst = dest / os.path.basename(str(cfg.journal_path))
+        _sh.copy2(str(cfg.journal_path), str(jdst))
+        os.chmod(str(jdst), 0o640)
+        report["files"].append({"name": jdst.name, "path": str(jdst),
+                                "bytes": os.path.getsize(str(jdst))})
+
+    report["ok"] = not failed
+    report["restore"] = (
+        "stop the server, then: cp %s/labels.sqlite %s  (and accounts.sqlite "
+        "to %s). Both are standalone files; there is no -wal to carry."
+        % (dest, cfg.db_path, cfg.accounts_db))
+    print(json.dumps(report, indent=2))
+    if failed:
+        raise SystemExit("; ".join(failed))
+    print("\nThis directory is 0700 and sits on the same disk as the original.\n"
+          "A backup that dies with the machine it is protecting is not one:\n"
+          "copy it somewhere else, and keep that copy as protected as this is.")
+
+
 def cmd_audit_passwords(a):
     """Which accounts would fail today's password policy.
 
@@ -344,6 +430,10 @@ def main(argv=None):
     s.add_argument("--from-user", default=None,
                    help="the username in that database, if it differs")
     s.set_defaults(func=cmd_seed_admin)
+
+    s = sub.add_parser("backup", help="verified copy of both databases")
+    s.add_argument("--out", default=None, help="directory (default <ROOT>/backups)")
+    s.set_defaults(func=cmd_backup)
 
     s = sub.add_parser("audit-passwords",
                        help="which accounts fail today's password policy")

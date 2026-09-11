@@ -1031,6 +1031,32 @@ def run(root=None, keep=False, bind_port=None):
     ck("and the members page no longer takes an invitation from a query parameter",
        ("z" * 43) not in gcl.get("/admin?token=" + "z" * 43).get_data(as_text=True))
 
+    # ---- a backup that has been read back ----
+    import subprocess as _sp
+    _runner = str(Path(__file__).resolve().parent.parent / "run_dashboard.py")
+    _bout = Path(root) / "bk"
+    _bk = _sp.run([sys.executable, _runner, "--root", str(acfg.root),
+                   "backup", "--out", str(_bout)],
+                  capture_output=True, text=True)
+    ck("a backup runs and reports itself ok", _bk.returncode == 0,
+       (_bk.stderr or _bk.stdout)[-120:])
+    _made = sorted(_bout.rglob("labels.sqlite"))
+    ck("it produced a standalone labels database", bool(_made))
+    if _made:
+        _bc = sqlite3.connect("file:%s?mode=ro" % _made[0], uri=True)
+        try:
+            ck("the copy passes integrity_check",
+               _bc.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
+            ck("and holds the same number of labels as the original",
+               _bc.execute("SELECT COUNT(*) FROM labels").fetchone()[0]
+               == lstore.conn().execute("SELECT COUNT(*) FROM labels").fetchone()[0])
+        finally:
+            _bc.close()
+        ck("the accounts copy is not group or world readable",
+           all((os.stat(str(f_)).st_mode & 0o077) == 0
+               for f_ in _bout.rglob("accounts.sqlite")),
+           [oct(os.stat(str(f_)).st_mode & 0o777) for f_ in _bout.rglob("accounts.sqlite")])
+
     # ---- browser hardening and transport ----
     _h = gcl.get("/").headers
     for _name, _want in (("X-Content-Type-Options", "nosniff"),
