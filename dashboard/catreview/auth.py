@@ -41,7 +41,26 @@ from flask import (abort, g, jsonify, make_response, redirect, render_template,
 
 from . import accounts as acct
 
+# __Host- is a prefix browsers enforce rather than a naming convention: a
+# cookie whose name starts with it is ACCEPTED only when it is Secure, Path=/
+# and carries no Domain -- which together mean only this exact host can set it.
+#
+# That matters here because <public-host> has siblings. label, dogs, status,
+# deer-lookup and caribou all sit under <parent-domain>, and cookies do not respect
+# origin the way everything else does: any of them can set a cookie for
+# Domain=.<parent-domain> and the browser will send it here too. Without the prefix,
+# a compromised sibling can plant its own valid session cookie and silently put
+# a reviewer into an account the attacker controls -- the same outcome the
+# login-CSRF gate exists to prevent, reached without a form post at all.
+#
+# The prefix is only used where it can be honoured. Over plain HTTP the cookie
+# cannot be Secure, so a prefixed name would be rejected outright and nobody
+# could sign in to a local dev server. Read and write both go through
+# cookie_name(), so the two can never disagree -- and note the fallback is NOT
+# "try the unprefixed name as well": accepting that over HTTPS would hand the
+# tossing attack straight back.
 COOKIE = "catdash_session"
+HOST_PREFIX = "__Host-"
 SESSION_VERSION = "s1"
 SIGN_LABEL = b"catreview-session-v1"
 CSRF_LABEL = b"catreview-csrf-v1"
@@ -317,15 +336,27 @@ def over_https():
     return proto.split(",")[0].strip().lower() == "https"
 
 
+def cookie_name(base):
+    """The name this request's cookies are set and read under.
+
+    Prefixed when the cookie will actually be Secure, bare when it cannot be.
+    Deterministic per request, so the name written is the name read.
+    """
+    return (HOST_PREFIX + base) if over_https() else base
+
+
 def _set_cookie(resp, value, max_age):
-    resp.set_cookie(COOKIE, value, max_age=max_age, httponly=True,
+    resp.set_cookie(cookie_name(COOKIE), value, max_age=max_age, httponly=True,
                     samesite="Lax", secure=over_https(), path="/")
     return resp
 
 
 def _clear_cookie(resp):
-    resp.set_cookie(COOKIE, "", max_age=0, httponly=True, samesite="Lax",
-                    secure=over_https(), path="/")
+    # both names: a browser holding the pre-prefix cookie should not keep
+    # sending a dead one on every request for the next week
+    for name in (cookie_name(COOKIE), COOKIE):
+        resp.set_cookie(name, "", max_age=0, httponly=True, samesite="Lax",
+                        secure=over_https(), path="/")
     return resp
 
 
@@ -335,7 +366,7 @@ def gate_token(nonce, key_path):
 
 def gate_ok(key_path):
     """Whether this POST carries a form token matching its own gate cookie."""
-    nonce = request.cookies.get(GATE_COOKIE, "")
+    nonce = request.cookies.get(cookie_name(GATE_COOKIE), "")
     given = request.form.get(GATE_FIELD) or ""
     if not nonce or not given:
         return False
@@ -343,8 +374,8 @@ def gate_ok(key_path):
 
 
 def _set_gate(resp, nonce):
-    resp.set_cookie(GATE_COOKIE, nonce, max_age=GATE_TTL, httponly=True,
-                    samesite="Lax", secure=over_https(), path="/")
+    resp.set_cookie(cookie_name(GATE_COOKIE), nonce, max_age=GATE_TTL,
+                    httponly=True, samesite="Lax", secure=over_https(), path="/")
     return resp
 
 
@@ -471,7 +502,7 @@ def install(app, cfg, store, labels=None):
         g.user = None
         g.session = None
         g.csrf = ""
-        raw = request.cookies.get(COOKIE, "")
+        raw = request.cookies.get(cookie_name(COOKIE), "")
         if raw:
             user, payload = resolve(raw, key_path, store)
             if user:

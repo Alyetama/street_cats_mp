@@ -1077,6 +1077,49 @@ def run(root=None, keep=False, bind_port=None):
                for f_ in _bout.rglob("accounts.sqlite")),
            [oct(os.stat(str(f_)).st_mode & 0o777) for f_ in _bout.rglob("accounts.sqlite")])
 
+    # ---- cookies a sibling subdomain cannot forge ----
+    # <public-host> shares <parent-domain> with label, dogs, status, deer-lookup
+    # and caribou. Any of them can set Domain=.<parent-domain> and the browser sends
+    # it here too, so without __Host- a compromised sibling can plant a session.
+    _hc = gapp.test_client()
+    _hp = _hc.get("/login", base_url="https://cats.example.org")
+    _hset = " ".join(_hp.headers.getlist("Set-Cookie"))
+    ck("over https the gate cookie carries the __Host- prefix",
+       "__Host-catdash_gate=" in _hset, _hset[:90])
+    ck("and it is Secure, Path=/ and has no Domain, as the prefix requires",
+       "Secure" in _hset and "Path=/" in _hset and "Domain=" not in _hset,
+       _hset[:120])
+    _hg = _re.search(r'name="gate" value="([^"]*)"',
+                     _hp.get_data(as_text=True)).group(1)
+    _hl = _hc.post("/login", base_url="https://cats.example.org",
+                   data={"username": "secother", "password": "amber-lantern-88",
+                         "gate": _hg})
+    ck("signing in over https sets a __Host- session cookie",
+       any("__Host-catdash_session=" in c_
+           for c_ in _hl.headers.getlist("Set-Cookie")),
+       _hl.headers.getlist("Set-Cookie")[:1])
+
+    # the fallback that would have given the attack straight back
+    _tc = gapp.test_client()
+    _tc.set_cookie("catdash_session", _re.sub(r"^.*?=", "", "x=" + "s1.Zm9v.YmFy"),
+                   domain="cats.example.org")
+    ck("an unprefixed session cookie is ignored over https",
+       _tc.get("/review", base_url="https://cats.example.org"
+               ).status_code in (302, 303))
+
+    # and over plain http the prefix is dropped, or a dev server could never
+    # set a cookie the browser would keep
+    _pc = gapp.test_client()
+    _pset = " ".join(_pc.get("/login").headers.getlist("Set-Cookie"))
+    ck("over plain http the bare name is used instead",
+       "catdash_gate=" in _pset and "__Host-" not in _pset, _pset[:80])
+    _pg = _re.search(r'name="gate" value="([^"]*)"',
+                     _pc.get("/login").get_data(as_text=True)).group(1)
+    ck("and signing in over plain http still works",
+       _pc.post("/login", data={"username": "secother",
+                                "password": "amber-lantern-88",
+                                "gate": _pg}).status_code in (302, 303))
+
     # ---- browser hardening and transport ----
     _h = gcl.get("/").headers
     for _name, _want in (("X-Content-Type-Options", "nosniff"),
