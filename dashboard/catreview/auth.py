@@ -56,6 +56,37 @@ MAX_COOKIE = 4096
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_FIELD = "csrf"
 
+# Forwarded headers are a client's claim until a proxy you control rewrote
+# them. Set CATDASH_TRUSTED_PROXY=1 only when this app is served behind a
+# reverse proxy that sets X-Forwarded-Proto and X-Forwarded-For itself, and
+# that is not reachable directly. Unset, both headers are ignored entirely.
+ENV_TRUSTED_PROXY = "CATDASH_TRUSTED_PROXY"
+# Set CATDASH_FORCE_HTTPS=1 on the public deployment: it marks the session
+# cookie Secure whatever the request looked like, sends HSTS, and redirects a
+# plaintext GET to https instead of answering it.
+ENV_FORCE_HTTPS = "CATDASH_FORCE_HTTPS"
+HSTS_MAX_AGE = 63072000          # two years, the value preload lists want
+
+# What the pages actually need. No CDN, no webfont, no inline script: the four
+# onclick="" handlers moved into static/behaviors.js so this can say
+# script-src 'self' with no 'unsafe-inline' -- a policy that allows inline
+# script allows an injected one, which is the whole attack.
+#
+# style-src keeps 'unsafe-inline' because the templates carry style="" on
+# layout elements and the chart code sets .style.width per mark. Inline style
+# is a far smaller primitive than inline script, and removing it is a
+# rewrite of the entire visual layer for a much smaller gain.
+CSP = ("default-src 'self'; "
+       "script-src 'self'; "
+       "style-src 'self' 'unsafe-inline'; "
+       "img-src 'self'; "
+       "font-src 'self'; "
+       "connect-src 'self'; "
+       "form-action 'self'; "
+       "frame-ancestors 'none'; "
+       "base-uri 'none'; "
+       "object-src 'none'")
+
 # Paths reachable without a session. Everything else needs one.
 PUBLIC_PREFIXES = ("/static/",)
 PUBLIC_PATHS = frozenset({"/login", "/logout", "/healthz", "/invite",
@@ -231,9 +262,43 @@ def csrf_ok(payload, given, key_path):
 
 
 # ── cookie ────────────────────────────────────────────────────────────────
-def over_https():
+def trusted_proxy():
+    return os.environ.get(ENV_TRUSTED_PROXY, "").strip().lower() in ("1", "true", "yes")
+
+
+def force_https():
+    return os.environ.get(ENV_FORCE_HTTPS, "").strip().lower() in ("1", "true", "yes")
+
+
+def over_https_wire():
+    """Whether this request ACTUALLY arrived over TLS.
+
+    over_https() answers "should the cookie be marked Secure", and under
+    CATDASH_FORCE_HTTPS that is always yes. The redirect needs the other
+    question, or it would never fire.
+    """
     if request.is_secure:
         return True
+    if not trusted_proxy():
+        return False
+    proto = request.headers.get("X-Forwarded-Proto", "")
+    return proto.split(",")[0].strip().lower() == "https"
+
+
+def over_https():
+    """Whether this request reached us over TLS.
+
+    X-Forwarded-Proto is a header the client sends unless something you
+    control overwrote it, so it is read only when CATDASH_TRUSTED_PROXY says a
+    proxy is in front. Believing it unconditionally lets a plaintext client
+    decide whether its own cookie is marked Secure.
+    """
+    if force_https():
+        return True
+    if request.is_secure:
+        return True
+    if not trusted_proxy():
+        return False
     proto = request.headers.get("X-Forwarded-Proto", "")
     return proto.split(",")[0].strip().lower() == "https"
 
@@ -251,12 +316,24 @@ def _clear_cookie(resp):
 
 
 def client_source():
-    """What login throttling counts against. The peer, not a header.
+    """What login throttling counts against.
 
     X-Forwarded-For is attacker-controlled unless a proxy you trust rewrote
     it, and counting failures against a header lets one client look like a
-    million.
+    million -- so it is read only when CATDASH_TRUSTED_PROXY is set.
+
+    The mirror of that mistake is counting the whole internet as one client:
+    behind a reverse proxy, remote_addr is the PROXY's address for every
+    visitor, so a single throttle row covers everybody. Six wrong passwords
+    from one stranger then locks every student out, and no individual
+    attacker is ever counted. Where a proxy is declared, the rightmost hop it
+    appended is the one it saw and the one worth counting.
     """
+    if trusted_proxy():
+        fwd = request.headers.get("X-Forwarded-For", "")
+        parts = [p.strip() for p in fwd.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
     return request.remote_addr or "unknown"
 
 
@@ -365,11 +442,36 @@ def install(app, cfg, store, labels=None):
                 abort(403)
         return None
 
+    @app.before_request
+    def _https_only():
+        """On the public deployment, a plaintext request is redirected, not
+        answered. Answering it means the password or the session cookie has
+        already crossed the wire in the clear."""
+        if not force_https() or over_https_wire():
+            return None
+        if request.method not in ("GET", "HEAD"):
+            # a redirect drops the body, so there is nothing honest to do with
+            # a plaintext POST except refuse it
+            return ("This site is HTTPS only.", 403,
+                    {"Content-Type": "text/plain; charset=utf-8"})
+        target = request.url.replace("http://", "https://", 1)
+        return redirect(target, code=308)
+
     @app.after_request
     def _headers(resp):
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "same-origin")
+        resp.headers.setdefault("Content-Security-Policy", CSP)
+        resp.headers.setdefault("Permissions-Policy",
+                                "geolocation=(), camera=(), microphone=(), "
+                                "payment=(), usb=(), interest-cohort=()")
+        resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        resp.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        if force_https():
+            resp.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=%d; includeSubDomains" % HSTS_MAX_AGE)
         if request.path in ("/login",) or request.path.startswith("/invite/"):
             resp.headers["Cache-Control"] = "no-store"
         return resp

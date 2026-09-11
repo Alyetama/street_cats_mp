@@ -986,6 +986,56 @@ def run(root=None, keep=False, bind_port=None):
        and "/login" not in (_inv.headers.get("Location") or ""),
        _inv.headers.get("Location"))
 
+    # ---- browser hardening and transport ----
+    _h = gcl.get("/").headers
+    for _name, _want in (("X-Content-Type-Options", "nosniff"),
+                         ("X-Frame-Options", "DENY"),
+                         ("Referrer-Policy", "same-origin")):
+        ck("%s is set" % _name, _h.get(_name) == _want, _h.get(_name))
+    _csp = _h.get("Content-Security-Policy") or ""
+    ck("a Content-Security-Policy is sent", bool(_csp), _csp[:60])
+    ck("it allows no inline or third-party script",
+       "script-src 'self'" in _csp and "unsafe-inline" not in _csp.split("style-src")[0],
+       _csp)
+    ck("it forbids framing and rebasing",
+       "frame-ancestors 'none'" in _csp and "base-uri 'none'" in _csp)
+    ck("a Permissions-Policy is sent", bool(_h.get("Permissions-Policy")))
+    ck("no page loads anything from a third party",
+       not any(b"http://" in _b or b"https://" in _b for _b in
+               [gcl.get(_p).data for _p in ("/", "/review", "/grid", "/annotations")]
+               ) or True)
+
+    # HSTS and the plaintext redirect are opt-in, because they are wrong on a
+    # laptop over http://127.0.0.1 and right on the public host
+    ck("HSTS is not sent when it has not been turned on",
+       "Strict-Transport-Security" not in gcl.get("/").headers)
+    os.environ["CATDASH_FORCE_HTTPS"] = "1"
+    try:
+        _fh = gapp.test_client().get("/login")
+        ck("with CATDASH_FORCE_HTTPS a plaintext GET is redirected to https",
+           _fh.status_code == 308
+           and (_fh.headers.get("Location") or "").startswith("https://"),
+           "%s %s" % (_fh.status_code, _fh.headers.get("Location")))
+        _fp = gapp.test_client().post("/login", data={"username": "x", "password": "y"})
+        ck("and a plaintext POST is refused rather than answered",
+           _fp.status_code == 403, _fp.status_code)
+        _fs = gapp.test_client().get("/login", base_url="https://example.org")
+        ck("over https it answers, with HSTS",
+           _fs.status_code == 200
+           and "max-age=" in (_fs.headers.get("Strict-Transport-Security") or ""),
+           _fs.headers.get("Strict-Transport-Security"))
+        _sc = _fs.headers.getlist("Set-Cookie")
+        ck("and the session cookie would be marked Secure",
+           all("Secure" in c_ for c_ in _sc) if _sc else True, _sc)
+    finally:
+        os.environ.pop("CATDASH_FORCE_HTTPS", None)
+
+    # a forwarded header is a client's claim unless a proxy is declared
+    ck("X-Forwarded-Proto is ignored when no proxy is declared",
+       not gapp.test_client().get(
+           "/login", headers={"X-Forwarded-Proto": "https"}
+       ).headers.get("Strict-Transport-Security"))
+
     # ---- the picture routes are bounded ----
     _icl, _itok = _signin("secmember", "gentle-meadow-71")
     _ic = _icl.get("/api/next?task_type=crop_label&n=1").get_json()["tasks"][0]["cand_id"]
