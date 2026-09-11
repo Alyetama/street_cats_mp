@@ -165,6 +165,21 @@ const CR = {
     d.className = 'flash act';
     d.setAttribute('role', 'status');
 
+    // A picture, when the caller has one. Four toasts that differ only by a
+    // candidate id are four identical toasts; the thumbnail is what makes
+    // "which one was that" answerable without reading a hex string.
+    if (opts.thumb) {
+      const im = document.createElement('img');
+      im.className = 'act-thumb';
+      im.alt = '';                                 // decorative: the text says it
+      im.loading = 'eager';
+      // a missing source file must not leave a broken-image glyph sitting in
+      // the toast -- the toast is still useful without the picture
+      im.onerror = () => im.remove();
+      im.src = opts.thumb;
+      d.appendChild(im);
+    }
+
     const msg = document.createElement('span');
     msg.className = 'act-text';
     msg.textContent = opts.text || '';           // textContent: never innerHTML

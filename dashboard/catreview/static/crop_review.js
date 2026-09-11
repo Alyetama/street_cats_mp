@@ -600,6 +600,9 @@ async function withdraw(t, label) {
 function offerUndo(t, label) {
   const toast = CR.actionToast({
     text: 'Saved ' + CR.nice(label) + ' · ' + t.cand_id,
+    // the exact URL the crop view used, corrected rectangle and all, so the
+    // browser almost always has it already
+    thumb: cropUrl(t),
     action: 'Undo',
     ms: 5000,
     onAction: () => withdraw(t, label)

@@ -634,6 +634,14 @@ dl.kv dd{
 .note.warn{border-left:3px solid var(--acc);padding-left:9px;margin:8px 0 2px}
 
 .flash.act{display:flex;align-items:center;gap:12px}
+/* The same URL the main view just loaded, so it is normally a cache hit and
+   costs no second render. Fixed box with object-fit, because a crop can be any
+   aspect ratio and a toast that changes height per candidate would make the
+   stack jump under the reviewer's cursor. */
+.act-thumb{
+  flex:0 0 auto;width:44px;height:44px;object-fit:cover;
+  border-radius:var(--r-sm);border:1px solid var(--line-2);background:var(--ground);
+}
 .flash.act .act-text{flex:1 1 auto}
 .flash.act .btn{flex:0 0 auto}
 

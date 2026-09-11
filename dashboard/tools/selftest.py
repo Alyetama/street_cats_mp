@@ -419,6 +419,14 @@ def run(root=None, keep=False, bind_port=None):
        "CR.post('/api/undo'" in _cj)
     ck("undoing by key takes the matching toast down with it",
        "dropUndoToast(j.cand_id)" in _cj)
+    ck("each undo toast carries the crop it is offering to take back",
+       "thumb: cropUrl(t)" in _cj and "act-thumb" in _cm)
+    ck("a thumbnail that will not load removes itself rather than sitting broken",
+       "im.onerror = () => im.remove()" in _cm)
+    ck("and it reuses the url the crop view already fetched, so it costs no render",
+       "the exact URL the crop view used" in _cj)
+    ck("the thumbnail is a fixed box, so the stack cannot jump per candidate",
+       "object-fit:cover" in (_js / "catreview.css").read_text(encoding="utf-8"))
     ck("toasts stack rather than pile up",
        "CR._stackFlashes()" in _cm and "MAX_ACTION_TOASTS" in _cm)
     # an assignment, not the word: the code comment beside it says
