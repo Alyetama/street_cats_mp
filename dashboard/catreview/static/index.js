@@ -115,9 +115,10 @@ function render(a) {
       CH.fmt(q.n_remaining) + ' left';
     m.appendChild(cap);
     tr2.appendChild(c(m));
-    tr2.appendChild(c('<a class="btn ghost" href="/review?queue=' + encodeURIComponent(q.queue_name) +
-      '">crops</a> <a class="btn ghost" href="/frames?queue=' +
-      encodeURIComponent(q.queue_name) + '">frames</a>'));
+    // only "review": /frames went with the frame boxes surface, and the link
+    // outlived it, so every queue row offered a button that led to a 404
+    tr2.appendChild(c('<a class="btn ghost" href="/review?queue=' +
+      encodeURIComponent(q.queue_name) + '">review</a>'));
     tb.appendChild(tr2);
   });
 

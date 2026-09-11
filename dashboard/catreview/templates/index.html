@@ -110,12 +110,26 @@
   {% if is_admin or not require_login %}
   <div class="panel g12">
     <div class="sh">where things live</div>
+    {# data-copy carries the path itself: what lands on the clipboard is what
+       the server rendered, not whatever the cell looks like once it has
+       wrapped. behaviors.js wires it, so there is no inline handler and the
+       Content-Security-Policy stays script-src 'self'. #}
+    {% macro pathrow(name, value) %}
+      <tr>
+        <td style="width:150px">{{ name }}</td>
+        <td class="path">
+          <span>{{ value }}</span>
+          <button class="btn ghost copy" type="button" data-copy="{{ value }}"
+                  aria-label="Copy the {{ name }} path">copy</button>
+        </td>
+      </tr>
+    {% endmacro %}
     <table class="tbl"><tbody>
-      <tr><td style="width:150px">database</td><td class="path">{{ cfg.db_path }}</td></tr>
-      <tr><td>journal</td><td class="path">{{ cfg.journal_path }}</td></tr>
-      <tr><td>queue files</td><td class="path">{{ cfg.queue_dir }}</td></tr>
-      <tr><td>asset cache</td><td class="path">{{ cfg.cache_dir }}</td></tr>
-      <tr><td>exports</td><td class="path">{{ cfg.export_dir }}</td></tr>
+      {{ pathrow('database', cfg.db_path) }}
+      {{ pathrow('journal', cfg.journal_path) }}
+      {{ pathrow('queue files', cfg.queue_dir) }}
+      {{ pathrow('asset cache', cfg.cache_dir) }}
+      {{ pathrow('exports', cfg.export_dir) }}
     </tbody></table>
   </div>
   {% endif %}

@@ -290,6 +290,11 @@ label.field{display:inline-flex;align-items:center;gap:6px}
 .tbl tbody tr:hover td{background:rgba(255,255,255,.055)}
 .tblwrap{overflow-x:auto}
 .path{font-size:11.5px;color:var(--ink-2);word-break:break-all}
+/* the path and its copy button on one line, the button holding its width so a
+   long path wraps against it rather than pushing it off the row */
+td.path{display:flex;align-items:flex-start;gap:8px}
+td.path > span{flex:1 1 auto;min-width:0}
+.btn.copy{flex:0 0 auto;height:var(--ctl-h-sm);padding:0 8px;font-size:11px}
 
 /* key/value readout — the sidebar's basic unit */
 dl.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;margin:0;font-size:12px}

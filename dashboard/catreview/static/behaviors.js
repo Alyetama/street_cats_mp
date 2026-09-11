@@ -35,6 +35,49 @@
       el.addEventListener('click', function () { el.select(); });
     });
 
+    // data-copy="<text>" — put it on the clipboard, and say so on the button.
+    // The value is carried on the attribute rather than read out of the DOM so
+    // what is copied is exactly what the server rendered, not whatever the
+    // cell happens to look like after wrapping.
+    document.querySelectorAll('[data-copy]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        var text = el.getAttribute('data-copy') || '';
+        var said = el.textContent;
+        function done(ok) {
+          el.textContent = ok ? 'copied' : 'press Ctrl+C';
+          el.classList.toggle('on', ok);
+          setTimeout(function () {
+            el.textContent = said;
+            el.classList.remove('on');
+          }, 1400);
+        }
+        // The async clipboard needs a secure context and a permission that can
+        // be refused, so there is always a second way through: a throwaway
+        // textarea and the old execCommand, and failing that the text is left
+        // selected for the person to copy by hand.
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).then(function () { done(true); },
+                                                   function () { fallback(); });
+          return;
+        }
+        fallback();
+
+        function fallback() {
+          var ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.top = '-1000px';
+          document.body.appendChild(ta);
+          ta.select();
+          var ok = false;
+          try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+          ta.remove();
+          done(ok);
+        }
+      });
+    });
+
     document.querySelectorAll('[data-confirm]').forEach(function (el) {
       el.addEventListener('click', function (ev) {
         if (!window.confirm(el.getAttribute('data-confirm'))) ev.preventDefault();

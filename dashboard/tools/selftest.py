@@ -426,6 +426,27 @@ def run(root=None, keep=False, bind_port=None):
     ck("the readout leads with the filtered number when one is set",
        "left in this filter" in _cjs)
 
+    _tpl_dir2 = Path(__file__).resolve().parent.parent / "catreview" / "templates"
+    # ---- the paths panel, and a link that outlived its page ----
+    _bj = (_js / "behaviors.js").read_text(encoding="utf-8")
+    _ij = (_js / "index.js").read_text(encoding="utf-8")
+    _idx = (_tpl_dir2 / "index.html").read_text(encoding="utf-8")
+    ck("each path offers a copy button",
+       'data-copy="{{ value }}"' in _idx and "[data-copy]" in _bj)
+    ck("what is copied is the value the server rendered, not the cell's text",
+       'el.getAttribute(\'data-copy\')' in _bj)
+    ck("copying works without the async clipboard api",
+       "execCommand('copy')" in _bj and "ta.remove();" in _bj)
+    ck("and it is wired declaratively, so the policy stays script-src 'self'",
+       "onclick=" not in _idx)
+    # the frames surface was removed; the queue table went on linking to it
+    # the href, not the word: the comment above that line explains what was
+    # removed and says "/frames" while doing so
+    _hrefs = _rehex.findall(r'href="(/[a-z]+)', _ij)
+    ck("no queue row links to a page that was removed",
+       "/frames" not in _hrefs and "/grid" not in _hrefs, _hrefs)
+    ck("and the review link is still there", "/review" in _hrefs, _hrefs)
+
     # ---- relabelling is a deliberate act, not a row of live buttons ----
     _aj = (_js / "annotations.js").read_text(encoding="utf-8")
     ck("the alternatives sit behind a Change label button",
