@@ -418,7 +418,15 @@ async function loadFilterOptions() {
   try {
     o = await CR.api('/api/filter_options?task_type=crop_label&queue=' +
                      encodeURIComponent(QUEUE || 'all'));
-  } catch (e) { return; }                     // the panel is an aid, not the page
+  } catch (e) {
+    // Silence here is how the panel came up empty and said nothing about it.
+    // The page still reviews without filters, so this is not fatal -- but it
+    // has to be visible, or the next stale asset is another silent blank.
+    const c = $('f-count');
+    if (c) c.textContent = 'The filter options could not be loaded. Reload the page; ' +
+                           'if it persists the queue still works unfiltered.';
+    return;
+  }
   fill($('f-queue'), o.queue_name, QUEUE, 'all queues');
   fill($('f-pool'), o.source_pool, POOL, 'any pool');
   fill($('f-cam'), o.camera_type, FILTERS.camera_type);

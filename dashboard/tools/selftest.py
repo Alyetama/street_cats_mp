@@ -301,6 +301,33 @@ def run(root=None, keep=False, bind_port=None):
                      if h.lower() not in _css})
     ck("no script paints in a colour the theme no longer has", not _stale, _stale)
 
+    # ---- a deploy cannot pair new markup with a stale script ----
+    # The HTML is no-store and the assets carry max-age=14400, so a fixed
+    # /static/x.js URL let a four-hour-old script meet a page that had just
+    # grown new markup -- which is precisely how the filter panel shipped
+    # rendering but empty. The mtime in the query string makes a changed file
+    # a changed URL.
+    _pg = cl.get("/review").get_data(as_text=True)
+    _srcs = _rehex.findall(r'(?:src|href)="(/static/[^"]+)"', _pg)
+    ck("every asset the page pulls is versioned",
+       _srcs and all("?v=" in u_ for u_ in _srcs), _srcs[:4])
+    ck("and the version is the file's own mtime, so only changed files bust",
+       all(_rehex.search(r"\?v=\d{6,}$", u_) for u_ in _srcs), _srcs[:2])
+    ck("the versioned url still serves the file",
+       cl.get(_srcs[0]).status_code == 200 if _srcs else False)
+    _before = _rehex.findall(r'(?:src|href)="(/static/crop_review[^"]+)"', _pg)
+    os.utime(str(_js / "crop_review.js"), None)
+    _after = _rehex.findall(r'(?:src|href)="(/static/crop_review[^"]+)"',
+                            cl.get("/review").get_data(as_text=True))
+    ck("touching a script changes the url a browser is told to fetch",
+       _before and _after and _before != _after, "%s -> %s" % (_before, _after))
+    ck("a template cannot reach out of the static directory",
+       "os.path.basename" in (Path(__file__).resolve().parent.parent /
+                              "catreview" / "app.py").read_text(encoding="utf-8"))
+    ck("a filter-options failure is shown, not swallowed",
+       "could not be loaded" in
+       (_js / "crop_review.js").read_text(encoding="utf-8"))
+
     # ---- narrowing the crop queue ----
     _fo = cl.get("/api/filter_options?task_type=crop_label").get_json()
     ck("the filter panel is offered real values with counts",

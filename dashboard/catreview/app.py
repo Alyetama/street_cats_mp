@@ -172,6 +172,29 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         # its SQLite handle and the WAL descriptor alongside it
         store.close_local()
 
+    # Static assets are served with a long max-age and, until now, at a URL
+    # that never changed. A browser that had the old crop_review.js therefore
+    # kept it for four hours while the HTML -- which is no-store -- arrived
+    # fresh on every load, so a deploy could hand somebody a new page wired to
+    # a stale script. That is exactly what happened to the filter panel: the
+    # markup rendered and the script that fills it was four hours old.
+    #
+    # The mtime goes in the query string, so a changed file is a changed URL
+    # and the cache is bypassed for that file only. Read per render: a stat()
+    # is cheap next to the template, and it means editing a script during
+    # development does not need a restart to be picked up.
+    def asset(name):
+        # basename: this is a Jinja global, and a template is not a place to
+        # be able to reach up out of the static directory
+        name = os.path.basename(str(name))
+        try:
+            v = int(os.path.getmtime(os.path.join(app.static_folder, name)))
+        except OSError:
+            v = 0
+        return "/static/%s?v=%d" % (name, v)
+
+    app.jinja_env.globals["asset"] = asset
+
     @app.context_processor
     def _identity():
         # Every page needs to know who the server will attribute a label to,
