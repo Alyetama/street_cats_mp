@@ -1,0 +1,61 @@
+{% extends "base.html" %}{% block title %}catreview · map{% endblock %}
+{% block body %}
+<h1>Where the cats are</h1>
+<p class="sub">Candidates by where the picture was taken. Counts are <b>binned</b>, not one mark
+  per candidate &mdash; 22,000 marks is a smear at world zoom, and the question here is where
+  cats are being found, not which doorway any one of them was in.</p>
+
+<div class="review">
+  <section class="stage" style="gap:14px">
+    <div class="filters">
+      <label class="field micro">show
+        <select id="m-show">
+          <option value="cat">confirmed cats</option>
+          <option value="labelled">everything reviewed</option>
+          <option value="all">every candidate</option>
+        </select>
+      </label>
+      <label class="field micro">queue
+        <select id="m-queue">
+          <option value="all">all</option>
+          {% for q in queues %}<option value="{{ q.queue_name }}">{{ q.queue_name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="field micro">bin
+        <select id="m-bin"></select>
+      </label>
+      <label class="field micro"><input type="checkbox" id="m-mine"> only mine</label>
+      <span class="grow"></span>
+      <span id="m-count" class="readout"></span>
+    </div>
+
+    <div class="panel" style="padding:0">
+      {# the versioned url, so the geometry follows a deploy like every other
+         asset and is never served stale from a four-hour cache #}
+      <div id="m-map" class="mapwell" role="img"
+           data-world="{{ asset('vendor/world.json') }}"
+           aria-label="World map of where candidates were photographed"></div>
+    </div>
+    <p class="note" id="m-note"></p>
+  </section>
+
+  <aside class="rail">
+    <div class="panel">
+      <div class="sh">on this map</div>
+      <dl id="m-stats" class="kv"></dl>
+    </div>
+    <div class="panel">
+      <div class="sh">by country</div>
+      <div class="tblwrap" style="max-height:420px;overflow:auto">
+        <table class="tbl"><thead>
+          <tr><th>iso3</th><th class="num">cats</th><th class="num">reviewed</th><th class="num">candidates</th></tr>
+        </thead><tbody id="m-countries"></tbody></table>
+      </div>
+    </div>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ asset('vendor/echarts.min.js') }}"></script>
+<script src="{{ asset('map.js') }}"></script>
+{% endblock %}

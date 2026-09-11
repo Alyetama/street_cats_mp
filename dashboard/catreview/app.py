@@ -184,9 +184,15 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     # is cheap next to the template, and it means editing a script during
     # development does not need a restart to be picked up.
     def asset(name):
-        # basename: this is a Jinja global, and a template is not a place to
-        # be able to reach up out of the static directory
-        name = os.path.basename(str(name))
+        # A template may name a file in a subdirectory (vendor/echarts.min.js),
+        # so this cannot simply basename. It normalises instead and refuses
+        # anything that climbs, is absolute, or is not a plain relative path --
+        # a Jinja global is not somewhere to be able to reach out of static/.
+        name = str(name).replace("\\", "/").lstrip("/")
+        parts = [p for p in name.split("/") if p not in ("", ".")]
+        if not parts or any(p == ".." for p in parts):
+            return "/static/"
+        name = "/".join(parts)
         try:
             v = int(os.path.getmtime(os.path.join(app.static_folder, name)))
         except OSError:
@@ -420,6 +426,42 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             d.update(image_roots=[str(x) for x in cfg.image_roots],
                      dogs_dashboard_port=DOGS_DASHBOARD_PORT)
         return jsonify(d)
+
+    @app.route("/api/map")
+    def api_map():
+        """Where the candidates are, in bins.
+
+        Aggregated, never one mark per candidate: 22,374 marks is a smear at
+        world zoom, and the question the map answers is "where are we finding
+        cats", not "which doorway was this one". No annotator name appears in
+        the reply -- the counts are the corpus's, not a person's -- except when
+        the caller asks for their own with mine=1.
+        """
+        bbox = None
+        raw = request.args.get("bbox")
+        if raw:
+            parts = raw.split(",")
+            if len(parts) == 4:
+                bbox = parts
+        mine = request.args.get("mine") in ("1", "true")
+        res = store.map_points(
+            bin_deg=request.args.get("bin", 1.0),
+            queue=request.args.get("queue"),
+            annotator=who() if mine else None,
+            label=request.args.get("label"),
+            only_labelled=request.args.get("only_labelled") in ("1", "true"),
+            bbox=bbox)
+        res["countries"] = store.map_countries(
+            only_labelled=request.args.get("only_labelled") in ("1", "true"))
+        res["coverage"] = store.coord_coverage()
+        res["bins"] = list(store.MAP_BINS)
+        res["label_vocab"] = list(LABEL_VOCAB)
+        return jsonify(res)
+
+    @app.route("/map")
+    def map_page():
+        return render_template("map.html", cfg=cfg, vocab=LABEL_VOCAB,
+                               queues=public_queues(), version=__version__)
 
     @app.route("/api/filter_options")
     def api_filter_options():

@@ -441,6 +441,9 @@ dl.kv dd{
 
 /* ── review rail ───────────────────────────────────────────────────────── */
 .rail{display:flex;flex-direction:column;gap:12px;min-width:0}
+/* the map surface. A fixed height because echarts sizes to its container and a
+   container that sizes to its content is a zero-height canvas. */
+.mapwell{height:min(70vh,640px);width:100%;border-radius:var(--r)}
 .rail .panel{padding:12px 14px}
 .advisory{border-left:2px solid var(--acc)}
 .note{font-size:11.5px;color:var(--ink-3);margin:0 0 10px;line-height:1.45}

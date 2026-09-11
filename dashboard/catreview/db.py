@@ -79,7 +79,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     is_pano       INTEGER,
     width         INTEGER,
     height        INTEGER,
-    rank_in_queue INTEGER
+    rank_in_queue INTEGER,
+    -- Where the picture was taken. NOT part of the queue contract: the queue
+    -- parquet is a work list and carries no coordinates, so the loader leaves
+    -- these NULL and `backfill-coords` fills them from the Mapillary metadata.
+    -- Here as well as in MIGRATIONS because a database created fresh is built
+    -- from this schema and never migrates.
+    lon           REAL,
+    lat           REAL
 );
 CREATE INDEX IF NOT EXISTS ix_tasks_queue_prio ON tasks(queue_name, priority DESC);
 CREATE INDEX IF NOT EXISTS ix_tasks_seq        ON tasks(seq);
@@ -159,6 +166,18 @@ MIGRATIONS = {
     "1.0": ("1.1", [("labels", "crop_box", "ALTER TABLE labels ADD COLUMN crop_box TEXT"),
                     ("label_events", "crop_box",
                      "ALTER TABLE label_events ADD COLUMN crop_box TEXT")]),
+    # 1.2 adds where the picture was taken. NOT part of the queue contract:
+    # queue_<name>.parquet carries no coordinates, so the loader cannot fill
+    # these and `backfill-coords` does it from the Mapillary metadata instead.
+    # Nullable throughout, and every consumer treats NULL as "not known yet".
+    "1.1": ("1.2", [("tasks", "lon", "ALTER TABLE tasks ADD COLUMN lon REAL"),
+                    ("tasks", "lat", "ALTER TABLE tasks ADD COLUMN lat REAL"),
+                    # the guard is "is this COLUMN already there", so an index
+                    # has to name something that can never be a column or it
+                    # would be skipped the moment lon exists. IF NOT EXISTS
+                    # makes re-running it harmless.
+                    ("tasks", "@index_lonlat",
+                     "CREATE INDEX IF NOT EXISTS tasks_lonlat ON tasks(lon, lat)")]),
 }
 
 
@@ -264,6 +283,25 @@ class LabelStore:
                       ("app", "catreview"))
         elif row["value"] != SCHEMA_VERSION:
             self._migrate(row["value"])
+        # After the migration, never inside SCHEMA_SQL. That script runs first,
+        # and on an existing database CREATE TABLE IF NOT EXISTS is a no-op --
+        # so an index over a column a migration is about to add would be asked
+        # for before the column exists and would fail the open. Indexes that
+        # depend on a migrated column belong here, where both paths have
+        # finished: a fresh file got the column from the schema, an old one
+        # from the migration.
+        self._ensure_late_indexes()
+
+    def _ensure_late_indexes(self):
+        c = self.conn()
+        for sql in ("CREATE INDEX IF NOT EXISTS tasks_lonlat ON tasks(lon, lat)",):
+            try:
+                c.execute(sql)
+            except sqlite3.OperationalError:
+                # a column this build expects is missing on a database this
+                # build cannot upgrade; the schema check above is what reports
+                # that, and an index is not the place to raise it
+                pass
 
     def _migrate(self, have):
         """Upgrade an existing file in place, one recorded version at a time.
@@ -417,6 +455,110 @@ class LabelStore:
                " ORDER BY t.priority DESC, t.rank_in_queue ASC, t.cand_id ASC LIMIT ?")
         args.append(int(limit))
         return [dict(r) for r in self.conn().execute(sql, args)]
+
+    # -- where the pictures were taken ----------------------------------
+    def set_coords(self, rows):
+        """Fill in lon/lat for a batch of image_ids. Returns rows touched.
+
+        Keyed on image_id, not cand_id: several candidates can be cut from one
+        frame and they all share its position.
+        """
+        n = 0
+        c = self.conn()
+        with self._wlock:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                for image_id, lon, lat in rows:
+                    cur = c.execute(
+                        "UPDATE tasks SET lon=?, lat=? WHERE image_id=?",
+                        (float(lon), float(lat), image_id))
+                    n += cur.rowcount or 0
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
+        return n
+
+    def coord_coverage(self):
+        r = self.conn().execute(
+            "SELECT COUNT(*) n, SUM(lon IS NOT NULL) have FROM tasks").fetchone()
+        return {"n_tasks": r["n"], "n_with_coords": r["have"] or 0}
+
+    # Degrees per bin. The map aggregates rather than plotting one mark per
+    # candidate: 22,374 marks is a smear at world zoom, and a bin is also the
+    # honest unit here -- the question the map answers is "where are we finding
+    # cats", not "exactly which doorway was this one".
+    MAP_BINS = (5.0, 2.0, 1.0, 0.5, 0.25, 0.1)
+
+    def map_points(self, bin_deg=1.0, queue=None, annotator=None, label=None,
+                   only_labelled=False, bbox=None):
+        """Counts per grid bin, with how many carry each label.
+
+        One row per occupied bin: its centre, how many candidates fall in it,
+        how many have a human label, and how many of those were called `cat`.
+        """
+        try:
+            bin_deg = float(bin_deg)
+        except (TypeError, ValueError):
+            bin_deg = 1.0
+        # clamped to the published set so a request cannot ask for a bin so
+        # small that every candidate becomes its own row
+        bin_deg = min(self.MAP_BINS, key=lambda b: abs(b - bin_deg))
+
+        where, args = ["t.lon IS NOT NULL", "t.lat IS NOT NULL"], []
+        if queue and queue != "all":
+            where.append("t.queue_name = ?"); args.append(queue)
+        if annotator and annotator != "all":
+            where.append("l.annotator = ?"); args.append(annotator)
+        if label and label != "all":
+            where.append("l.label = ?"); args.append(label)
+        if only_labelled:
+            where.append("l.cand_id IS NOT NULL")
+        if bbox:
+            try:
+                w, s, e, n = (float(v) for v in bbox)
+            except (TypeError, ValueError):
+                bbox = None
+            else:
+                where += ["t.lon >= ?", "t.lon <= ?", "t.lat >= ?", "t.lat <= ?"]
+                args += [min(w, e), max(w, e), min(s, n), max(s, n)]
+
+        sql = (
+            "SELECT CAST(FLOOR(t.lon / ?) AS INTEGER) gx, "
+            "       CAST(FLOOR(t.lat / ?) AS INTEGER) gy, "
+            "       COUNT(*) n, "
+            "       SUM(l.cand_id IS NOT NULL) n_labelled, "
+            "       SUM(l.label = 'cat') n_cat, "
+            "       SUM(l.label IN ('dog','other_animal')) n_other_animal, "
+            "       SUM(l.label = 'not_animal') n_not_animal "
+            "FROM tasks t LEFT JOIN labels l ON l.cand_id = t.cand_id "
+            "WHERE " + " AND ".join(where) +
+            " GROUP BY gx, gy ORDER BY n DESC LIMIT 20000")
+        out = []
+        for r in self.conn().execute(sql, [bin_deg, bin_deg] + args):
+            out.append({
+                # the centre of the bin, which is what a mark should sit on
+                "lon": round((r["gx"] + 0.5) * bin_deg, 6),
+                "lat": round((r["gy"] + 0.5) * bin_deg, 6),
+                "n": r["n"],
+                "n_labelled": r["n_labelled"] or 0,
+                "n_cat": r["n_cat"] or 0,
+                "n_other_animal": r["n_other_animal"] or 0,
+                "n_not_animal": r["n_not_animal"] or 0,
+            })
+        return {"bin_deg": bin_deg, "points": out}
+
+    def map_countries(self, only_labelled=False):
+        """Per-country totals, for the summary beside the map."""
+        w = ["t.iso3 IS NOT NULL"]
+        if only_labelled:
+            w.append("l.cand_id IS NOT NULL")
+        return [dict(r) for r in self.conn().execute(
+            "SELECT t.iso3, COUNT(*) n, SUM(l.label = 'cat') n_cat, "
+            "       SUM(l.cand_id IS NOT NULL) n_labelled "
+            "FROM tasks t LEFT JOIN labels l ON l.cand_id = t.cand_id "
+            "WHERE " + " AND ".join(w) +
+            " GROUP BY t.iso3 ORDER BY n_cat DESC, n DESC LIMIT 250")]
 
     def match_count(self, queue=None, task_type=None, annotator=None,
                     source_pool=None, filters=None, include_skipped=False):

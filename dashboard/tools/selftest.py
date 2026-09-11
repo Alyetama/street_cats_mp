@@ -321,9 +321,17 @@ def run(root=None, keep=False, bind_port=None):
                             cl.get("/review").get_data(as_text=True))
     ck("touching a script changes the url a browser is told to fetch",
        _before and _after and _before != _after, "%s -> %s" % (_before, _after))
-    ck("a template cannot reach out of the static directory",
-       "os.path.basename" in (Path(__file__).resolve().parent.parent /
-                              "catreview" / "app.py").read_text(encoding="utf-8"))
+    # the behaviour, not the implementation: asset() has to serve a file in a
+    # subdirectory (vendor/echarts.min.js) and still refuse anything climbing
+    _asset = app.jinja_env.globals.get("asset")
+    with app.test_request_context("/"):
+        _climb = [_asset(x) for x in ("../catreview/app.py", "/etc/passwd",
+                                      "a/../../b", "")]
+        _good = _asset("vendor/echarts.min.js")
+    ck("a template can name a file in a subdirectory of static",
+       _good.startswith("/static/vendor/echarts.min.js?v="), _good)
+    ck("but cannot reach out of the static directory",
+       not any(".." in u_ or u_.startswith("/static/../") for u_ in _climb), _climb)
     ck("a filter-options failure is shown, not swallowed",
        "could not be loaded" in
        (_js / "crop_review.js").read_text(encoding="utf-8"))
@@ -427,6 +435,90 @@ def run(root=None, keep=False, bind_port=None):
        "left in this filter" in _cjs)
 
     _tpl_dir2 = Path(__file__).resolve().parent.parent / "catreview" / "templates"
+    # ---- the map ----
+    _vend = _js / "vendor"
+    ck("the map library is vendored, not fetched from a cdn",
+       (_vend / "echarts.min.js").exists() and (_vend / "world.json").exists())
+    _mapjs = (_js / "map.js").read_text(encoding="utf-8")
+    ck("world.json is handed over parsed, so echarts never needs new Function",
+       "r.json()" in _mapjs and "registerMap" in _mapjs)
+    ck("and the policy still forbids eval",
+       "unsafe-eval" not in (Path(__file__).resolve().parent.parent /
+                             "catreview" / "auth.py").read_text(encoding="utf-8"))
+
+    _m = cl.get("/api/map?bin=1").get_json()
+    ck("the map answers with binned points, never one per candidate",
+       "points" in _m and _m["bin_deg"] == 1.0
+       and len(_m["points"]) <= _m["coverage"]["n_tasks"], len(_m["points"]))
+    ck("a bin is clamped to the published set",
+       cl.get("/api/map?bin=0.0001").get_json()["bin_deg"] in _m["bins"]
+       and cl.get("/api/map?bin=900").get_json()["bin_deg"] in _m["bins"]
+       and cl.get("/api/map?bin=junk").get_json()["bin_deg"] in _m["bins"])
+    ck("no reviewer is named anywhere in the reply",
+       "annotator" not in json.dumps(_m))
+    ck("every bin carries its own label breakdown",
+       all(set(("lon", "lat", "n", "n_cat", "n_labelled")) <= set(p_)
+           for p_ in _m["points"][:5]))
+    _bb = cl.get("/api/map?bin=1&bbox=-10,35,30,60").get_json()
+    ck("a bounding box narrows the map",
+       len(_bb["points"]) <= len(_m["points"]), "%d vs %d" % (len(_bb["points"]), len(_m["points"])))
+    ck("junk in the bounding box degrades instead of erroring",
+       cl.get("/api/map?bbox=a,b,c,d").status_code == 200
+       and cl.get("/api/map?bbox=1,2").status_code == 200)
+
+    # lon/lat are not part of the queue contract, so a database that has never
+    # been backfilled still has to work
+    # An existing database is migrated, and SCHEMA_SQL runs BEFORE the
+    # migration -- so an index over a column the migration is about to add
+    # fails the open and takes the whole store down. Rehearse the real upgrade.
+    _old = Path(root) / "old_schema.sqlite"
+    _oc = sqlite3.connect(str(_old))
+    _oc.executescript(
+        "CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT);"
+        "INSERT INTO schema_meta VALUES('schema_version','1.0');")
+    _oc.commit(); _oc.close()
+    try:
+        _up = LabelStore(str(_old))
+        ck("a database from an older schema still opens, and upgrades",
+           _up.schema_version() == SCHEMA_VERSION, _up.schema_version())
+        ck("and the index that needs a migrated column is there afterwards",
+           any("lonlat" in r["name"] for r in
+               _up.conn().execute("PRAGMA index_list('tasks')")))
+        ck("opening it a second time is a no-op, not an error",
+           LabelStore(str(_old)).schema_version() == SCHEMA_VERSION)
+    except Exception as _e:
+        ck("a database from an older schema still opens, and upgrades", False, str(_e)[:120])
+
+    _cols = {r["name"] for r in store.conn().execute("PRAGMA table_info(tasks)")}
+    ck("the schema carries a position per task", {"lon", "lat"} <= _cols)
+    ck("and a corpus with no positions still answers, with an empty map",
+       cl.get("/api/map").status_code == 200
+       and cl.get("/api/map").get_json()["points"] == [])
+
+    # now place a handful and check the binning arithmetic, which is the part
+    # that decides where a mark actually lands
+    _place = [r["image_id"] for r in store.conn().execute(
+        "SELECT DISTINCT image_id FROM tasks LIMIT 4")]
+    # two inside one 1-degree bin, two far away
+    _coords = [(_place[0], 106.81, -6.21), (_place[1], 106.88, -6.28),
+               (_place[2], -0.12, 51.50), (_place[3], 139.69, 35.69)]
+    store.set_coords(_coords)
+    _mp = cl.get("/api/map?bin=1").get_json()
+    ck("placed candidates appear on the map",
+       len(_mp["points"]) >= 1, len(_mp["points"]))
+    _by = {(p["lon"], p["lat"]): p for p in _mp["points"]}
+    # floor(-6.21) is -7, so the bin that holds it is centred on -6.5
+    ck("two candidates in one degree share a bin, centred on it",
+       (106.5, -6.5) in _by and len(_mp["points"]) == 3, sorted(_by)[:4])
+    ck("and a bin centre is the middle of the square, not a corner",
+       all(abs((p["lon"] / 1.0) % 1 - 0.5) < 1e-6 for p in _mp["points"]),
+       [p["lon"] for p in _mp["points"]][:4])
+    ck("a coarser bin merges them further",
+       len(cl.get("/api/map?bin=5").get_json()["points"])
+       <= len(cl.get("/api/map?bin=0.5").get_json()["points"]))
+    ck("coverage counts what has been placed",
+       cl.get("/api/map").get_json()["coverage"]["n_with_coords"] >= 1)
+
     # ---- the paths panel, and a link that outlived its page ----
     _bj = (_js / "behaviors.js").read_text(encoding="utf-8")
     _ij = (_js / "index.js").read_text(encoding="utf-8")

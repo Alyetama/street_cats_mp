@@ -10,6 +10,7 @@
     export           write verified parquet + YOLO layout + crop layout
     stats            print progress
     recover-journal  replay the fsynced JSONL journal into the DB
+    backfill-coords  fill tasks.lon/lat from the Mapillary metadata
     backup           verified copy of both databases
     audit-passwords  which accounts fail today's password policy
     selftest         end-to-end check against a synthetic queue
@@ -232,6 +233,66 @@ def cmd_seed_admin(a):
           % (u["username"], u["role"]))
 
 
+def cmd_backfill_coords(a):
+    """Fill tasks.lon / tasks.lat from the Mapillary metadata.
+
+    The queue parquet carries no coordinates -- it is a work list, not a
+    survey -- so the map has nowhere to read them from until this has run. It
+    joins on image_id, because several candidates are cut from one frame and
+    they all share its position.
+
+    Read-only against the metadata, idempotent, and safe to re-run after a new
+    queue lands: rows that already have a position are updated to the same
+    values.
+    """
+    import pyarrow.parquet as pq
+    import pyarrow.compute as pc
+    import pyarrow as pa
+
+    cfg = _cfg(a)
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    meta = a.meta or str(cfg.data_dir / "meta" / "ga_meta.parquet")
+    if not os.path.exists(meta):
+        raise SystemExit(
+            "no metadata at %s\n"
+            "  This reads image_id/lon/lat from the Mapillary metadata parquet.\n"
+            "  Point --meta at it." % meta)
+
+    want = [r["image_id"] for r in store.conn().execute(
+        "SELECT DISTINCT image_id FROM tasks WHERE image_id IS NOT NULL")]
+    if not want:
+        raise SystemExit("no tasks loaded; import a queue first")
+    print("%d distinct image(s) to place" % len(want))
+
+    want_arr = pa.array(sorted(want))
+    f = pq.ParquetFile(meta)
+    found, updated = 0, 0
+    # row group at a time: the file is 32M rows and 1.4 GB, and only three of
+    # its fourteen columns are needed
+    for i in range(f.num_row_groups):
+        tb = f.read_row_group(i, columns=["image_id", "lon", "lat"])
+        sel = tb.filter(pc.is_in(tb["image_id"], value_set=want_arr))
+        if not sel.num_rows:
+            continue
+        rows = [(iid, lo, la) for iid, lo, la
+                in zip(sel["image_id"].to_pylist(), sel["lon"].to_pylist(),
+                       sel["lat"].to_pylist())
+                if lo is not None and la is not None]
+        found += len(rows)
+        updated += store.set_coords(rows)
+
+    cov = store.coord_coverage()
+    print(json.dumps({"metadata": meta, "images_wanted": len(want),
+                      "rows_matched": found, "task_rows_updated": updated,
+                      "coverage": cov,
+                      "pct": round(100.0 * cov["n_with_coords"] / max(1, cov["n_tasks"]), 2)},
+                     indent=2))
+    if cov["n_with_coords"] < cov["n_tasks"]:
+        print("\n%d task(s) still have no position. They are simply left off the\n"
+              "map; nothing else changes."
+              % (cov["n_tasks"] - cov["n_with_coords"]))
+
+
 def cmd_backup(a):
     """A consistent, verified copy of both databases.
 
@@ -440,6 +501,12 @@ def main(argv=None):
     s.add_argument("--from-user", default=None,
                    help="the username in that database, if it differs")
     s.set_defaults(func=cmd_seed_admin)
+
+    s = sub.add_parser("backfill-coords",
+                       help="fill tasks.lon/lat from the Mapillary metadata")
+    s.add_argument("--meta", default=None,
+                   help="ga_meta.parquet (default <ROOT>/data/meta/ga_meta.parquet)")
+    s.set_defaults(func=cmd_backfill_coords)
 
     s = sub.add_parser("backup", help="verified copy of both databases")
     s.add_argument("--out", default=None, help="directory (default <ROOT>/backups)")

@@ -293,6 +293,40 @@ allowlist.
 `requirements.txt` pins what the app imports. `pip list --outdated -r` against it
 is how you learn one of them has had a security release.
 
+### The map
+
+`/map` plots where the candidates were photographed, using echarts over
+echarts' own `world.json`. Both are **vendored** into
+`catreview/static/vendor/` and served from this origin: the policy is
+`script-src 'self'` and this application loads nothing from a CDN. `world.json`
+is fetched and handed to `registerMap` already parsed — given a *string*,
+echarts' geoJSON reader falls back to `new Function` when `JSON.parse` is
+missing, which would need `unsafe-eval` in the policy. An object never reaches
+that branch.
+
+Counts are **binned server-side**, never one mark per candidate: 22,000 marks
+overlap into a smear at world zoom, and the question the page asks is where
+cats are being found, not which doorway any one of them was in. The bin sizes
+are a published set (5° down to 0.1°) and a request is clamped to the nearest,
+so nothing can ask for a bin so small that every candidate becomes its own row.
+No annotator name appears in the reply; the counts belong to the corpus, not to
+a person, unless the caller asks for their own with `mine=1`.
+
+Positions come from `tasks.lon` / `tasks.lat`, added in **schema 1.2** and
+filled by:
+
+    run_dashboard.py backfill-coords [--meta ga_meta.parquet]
+
+`queue_<name>.parquet` is a work list and carries no coordinates, so the loader
+cannot fill these and they are **not** part of the frozen queue contract. The
+backfill joins on `image_id` — several candidates are cut from one frame and
+share its position — and is idempotent, so re-run it after a new queue lands.
+On the live corpus it placed 22,127 of 22,374 in about a second; the remaining
+247 are simply left off the map and the page says so.
+
+A database that has never been backfilled still works: every consumer treats a
+NULL position as "not known", and `/map` draws an empty world.
+
 ### Backups
 
     run_dashboard.py backup [--out DIR]
