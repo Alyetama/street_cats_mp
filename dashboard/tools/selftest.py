@@ -976,6 +976,51 @@ def run(root=None, keep=False, bind_port=None):
        and "/login" not in (_inv.headers.get("Location") or ""),
        _inv.headers.get("Location"))
 
+    # ---- what a reviewer can see, and what only staff can ----
+    _vcl, _vtok = _signin("secmember", "gentle-meadow-71")
+    _pub = gapp.test_client()                      # no cookie at all
+    _hz = _pub.get("/healthz")
+    ck("public /healthz says the app is up and nothing else",
+       _hz.status_code == 200 and set(_hz.get_json()) == {"ok"}, _hz.get_json())
+    ck("and staff still get the detail they use it for",
+       "db" in gcl.get("/healthz").get_json())
+
+    _mc = _vcl.get("/api/config").get_json()
+    ck("a reviewer's /api/config carries no filesystem paths",
+       not any(k in _mc for k in ("db_path", "accounts_db", "root", "queue_dir",
+                                  "cache_dir", "export_dir", "image_roots")),
+       sorted(_mc))
+    ck("and still carries what the page renders with",
+       _mc.get("label_vocab") and _mc.get("grid_thumb_px"))
+    ck("staff still get the paths", "accounts_db" in gcl.get("/api/config").get_json())
+
+    ck("image roots are an operator's diagnostic",
+       _vcl.get("/api/image_roots").status_code == 403
+       and gcl.get("/api/image_roots").status_code == 200)
+
+    _vt = _vcl.get("/api/next?task_type=crop_label&n=1").get_json()["tasks"][0]
+    ck("a task payload carries no frame or crop path for a reviewer",
+       "frame_path" not in _vt and "crop_path" not in _vt, sorted(_vt)[:6])
+    ck("staff still see them",
+       "frame_path" in gcl.get("/api/next?task_type=crop_label&n=1"
+                               ).get_json()["tasks"][0])
+
+    ck("a reviewer cannot read everybody's annotations",
+       _vcl.get("/api/labels?annotator=all&limit=5").get_json()["labels"] == []
+       or all(r["annotator"] == "secmember" for r in
+              _vcl.get("/api/labels?annotator=all&limit=5").get_json()["labels"]))
+    ck("staff can",
+       gcl.get("/api/labels?annotator=all&limit=5").status_code == 200)
+
+    ck("a reviewer cannot reload the queues",
+       _vcl.post("/api/reload", json={}, headers={"X-CSRF-Token": _vtok}
+                 ).status_code == 403)
+    ck("nor run an export",
+       _vcl.post("/api/export", json={}, headers={"X-CSRF-Token": _vtok}
+                 ).status_code == 403)
+    ck("staff still can",
+       gcl.post("/api/reload", json={}, headers={"X-CSRF-Token": tok}).status_code == 200)
+
     # ---- a lease and an undo belong to whoever holds them ----
     _lcl, _ltok = _signin("secother", "amber-lantern-88")
     _held = _lcl.get("/api/next?task_type=crop_label&n=4&lease_all=1"

@@ -86,6 +86,21 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                                      else app.config["DEFAULT_ANNOTATOR"],
                 "require_login": app.config["REQUIRE_LOGIN"]}
 
+    def staff():
+        """Whether this caller may see operational detail and run operations.
+
+        With accounts off (the selftest's business-logic mode, never serving)
+        there is nobody to check, so the answer is yes; with the gate on it is
+        the owner or an administrator and nobody else.
+        """
+        return (not app.config["REQUIRE_LOGIN"]) or authmod.is_admin()
+
+    def staff_only():
+        """403 unless the caller is staff. Returns a response, or None."""
+        if staff():
+            return None
+        return jsonify(ok=False, error="administrators only"), 403
+
     def who():
         """Whose work this is.
 
@@ -123,10 +138,18 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         _EXISTS[path] = (ok, now)
         return ok
 
+    # Columns a reviewer never needs and that describe this machine rather
+    # than the picture. The browser reaches every image through /img/<view>/
+    # <cand_id>; it has never read a path out of the payload.
+    OPERATIONAL_FIELDS = ("frame_path", "crop_path")
+
     def task_payload(t, cheap=False, stat=True):
         if not t:
             return None
         d = {k: t[k] for k in t}
+        if not staff():
+            for k in OPERATIONAL_FIELDS:
+                d.pop(k, None)
         d["advisory"] = {k: t.get(k) for k in ADVISORY_FIELDS}
         d["has_crop_file"] = _exists(t.get("crop_path")) if stat else None
         d["frame_exists"] = _exists(t.get("frame_path")) if stat else None
@@ -210,18 +233,44 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     # ---------------- api ----------------
     @app.route("/healthz")
     def healthz():
-        return jsonify(ok=True, app="catreview", version=__version__,
-                       schema_version=store.schema_version(), port=cfg.port,
-                       db=str(cfg.db_path))
+        """Reachable without a session, so it answers the one question a
+        health check asks and nothing else.
+
+        It used to return the absolute path of the annotation database and the
+        port, to anybody on the internet. A liveness probe does not need the
+        filesystem layout of the host, and an attacker choosing where to aim
+        does."""
+        ok = True
+        try:
+            store.schema_version()
+        except Exception:
+            ok = False
+        if staff():
+            return jsonify(ok=ok, app="catreview", version=__version__,
+                           schema_version=store.schema_version(), port=cfg.port,
+                           db=str(cfg.db_path))
+        return jsonify(ok=ok), (200 if ok else 503)
 
     @app.route("/api/config")
     def api_config():
-        d = cfg.as_dict()
-        d.update(image_roots=[str(x) for x in cfg.image_roots],
-                 version=__version__, schema_version=store.schema_version(),
-                 label_vocab=list(LABEL_VOCAB), box_label_vocab=list(BOX_LABEL_VOCAB),
-                 task_types=list(TASK_TYPES), annotator=app.config["DEFAULT_ANNOTATOR"],
-                 dogs_dashboard_port=DOGS_DASHBOARD_PORT)
+        """What the page needs to render, plus — for staff — where things live.
+
+        cfg.as_dict() is the database path, the accounts database path, the
+        export directory and the project root. A reviewer needs the label
+        vocabulary and the thumbnail size; the layout of the server's disks is
+        reconnaissance, and accounts_db names the file holding every password
+        hash."""
+        d = {"label_vocab": list(LABEL_VOCAB),
+             "box_label_vocab": list(BOX_LABEL_VOCAB),
+             "task_types": list(TASK_TYPES),
+             "grid_thumb_px": cfg.grid_thumb_px,
+             "version": __version__,
+             "schema_version": store.schema_version(),
+             "annotator": app.config["DEFAULT_ANNOTATOR"]}
+        if staff():
+            d.update(cfg.as_dict())
+            d.update(image_roots=[str(x) for x in cfg.image_roots],
+                     dogs_dashboard_port=DOGS_DASHBOARD_PORT)
         return jsonify(d)
 
     @app.route("/api/queues")
@@ -238,7 +287,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                             annotator=who(),
                             days=_int(request.args.get("days"), 30, lo=1, hi=365),
                             agreement_for=request.args.get("agreement_for", "all"))
-        a["unreachable_image_roots"] = image_root_report()
+        # the report names absolute directories, so reviewers get the count
+        # (their pictures ARE broken and they should be told) without the paths
+        bad = image_root_report()
+        a["unreachable_image_roots"] = bad if staff() else []
+        a["n_unreachable_tasks"] = sum(r["n_tasks"] for r in bad)
         return jsonify(a)
 
     def image_root_report():
@@ -260,6 +313,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/image_roots")
     def api_image_roots():
+        # a list of absolute directories on the server, and the queues whose
+        # frames are not in them: an operator's diagnostic, not a reviewer's
+        refusal = staff_only()
+        if refusal:
+            return refusal
         return jsonify(image_roots=[str(p) for p in cfg.image_roots],
                        unreachable=image_root_report(),
                        env_var="CATDASH_IMAGE_ROOTS")
@@ -295,6 +353,15 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/reload", methods=["POST"])
     def api_reload():
+        """Re-read the queue files. Staff only.
+
+        load_into() prunes: task rows the queue file no longer contains are
+        DELETEd, and a label whose task is gone drops out of every view that
+        joins the two. Dropping a queue file in is an operator's act, and so
+        is deciding the server should pick it up."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
         body = request.get_json(silent=True) or {}
         rep = load_into(store, cfg.queue_dir, only=body.get("queue"))
         return jsonify(loaded=rep, queues=store.queues())
@@ -521,9 +588,14 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/labels")
     def api_labels():
-        # "mine" is the signed-in account; "all" is the only other option
+        # "mine" is the signed-in account; "all" is every reviewer's work and
+        # so is a staff view. A student asking for it got the whole corpus:
+        # every cand_id, every verdict, and the username beside each one --
+        # which is also the list of ids to aim the write endpoints at.
         a = request.args.get("annotator")
         if a is None or (app.config["REQUIRE_LOGIN"] and a != "all"):
+            a = who()
+        if a == "all" and not staff():
             a = who()
         res = store.list_labels(annotator=a, label=request.args.get("label"),
                                 queue=request.args.get("queue"),
@@ -621,6 +693,16 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/export", methods=["POST"])
     def api_export():
+        """Write the release artefacts. Staff only.
+
+        It is the whole study in one call: every human label to parquet, a
+        YOLO layout, and a crop layout that symlinks — or with copy_images,
+        copies — every labelled image. A reviewer had no reason to run it and
+        several ways to abuse it, from filling the disk to producing a dump of
+        the corpus in a directory they could then ask the server to serve."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
         b = request.get_json(silent=True) or {}
         if not isinstance(b, dict):
             return jsonify(ok=False, error="a JSON object is required"), 400
@@ -705,7 +787,15 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.errorhandler(500)
     def _err(e):  # pragma: no cover
-        return jsonify(ok=False, error=str(e)), 500
+        """str(e) on an unhandled exception is whatever the exception said --
+        an sqlite message with a path in it, a KeyError naming an internal
+        column, a PIL error naming a file. It goes to the log, not the wire."""
+        app.logger.exception("unhandled error on %s %s", request.method, request.path)
+        if staff():
+            return jsonify(ok=False, error=str(e)), 500
+        return jsonify(ok=False,
+                       error="Something went wrong on the server. It has been "
+                             "logged."), 500
 
     if accounts is not None:
         authmod.install(app, cfg, accounts, labels=store)

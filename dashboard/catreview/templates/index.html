@@ -104,6 +104,9 @@
     <dl id="k-agree" class="kv" style="margin-top:12px"></dl>
   </div>
 
+  {# Absolute paths on the server: reconnaissance for anyone who is not
+     running it, and of no use to a reviewer. Staff only. #}
+  {% if is_admin or not require_login %}
   <div class="panel g12">
     <div class="sh">where things live</div>
     <table class="tbl"><tbody>
@@ -114,6 +117,7 @@
       <tr><td>exports</td><td class="path">{{ cfg.export_dir }}</td></tr>
     </tbody></table>
   </div>
+  {% endif %}
 </section>
 {% endblock %}
 {% block scripts %}

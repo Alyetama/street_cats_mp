@@ -23,7 +23,7 @@ function fillQueueFilter(qs) {
 
 function render(a) {
   const t = a.totals;
-  renderAlerts(a.unreachable_image_roots || []);
+  renderAlerts(a.unreachable_image_roots || [], a.n_unreachable_tasks);
 
   // -- the one number the page leads with --------------------------------
   el('k-labelled').textContent = CH.fmt(t.n_labeled);
@@ -151,11 +151,25 @@ function render(a) {
    every picture. On its own that looks like a broken dashboard rather than a
    configuration that has not caught up with a new queue, so it gets said here
    in full, with the fix. */
-function renderAlerts(bad) {
+function renderAlerts(bad, nUnreachable) {
   const sec = el('alerts');
-  sec.hidden = !bad.length;
-  if (!bad.length) return;
-  const n = bad.reduce((s, r) => s + r.n_tasks, 0);
+  // The server sends the detail list to staff only — it names absolute
+  // directories on the host — but a reviewer whose pictures are 403ing still
+  // has to be told why, so the count comes through either way.
+  const total = bad.length ? bad.reduce((s, r) => s + r.n_tasks, 0)
+                           : (nUnreachable || 0);
+  sec.hidden = !total;
+  if (!total) return;
+  if (!bad.length) {
+    el('alert-body').textContent =
+      CH.fmt(total) + ' task' + (total === 1 ? '' : 's') + ' point at pictures this ' +
+      'server is not configured to read, so those pictures do not load. Tell whoever ' +
+      'runs the dashboard; they can see which directories are missing.';
+    el('alert-table').hidden = true;
+    return;
+  }
+  el('alert-table').hidden = false;
+  const n = total;
   const dirs = [...new Set(bad.map(r => r.prefix))].join(':');
   el('alert-body').innerHTML =
     CH.fmt(n) + ' task' + (n === 1 ? '' : 's') + ' point at frames outside the directories ' +
