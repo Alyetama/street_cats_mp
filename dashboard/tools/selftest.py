@@ -976,6 +976,17 @@ def run(root=None, keep=False, bind_port=None):
     # would refuse the sign-ins the checks below need
     astore.conn().execute("DELETE FROM throttle")
 
+    ck("the annotation database and its journal are not world readable",
+       all((os.stat(f_).st_mode & 0o007) == 0
+           for f_ in (str(acfg.db_path), str(acfg.journal_path))
+           if os.path.exists(f_)),
+       {f_: oct(os.stat(f_).st_mode & 0o777)
+        for f_ in (str(acfg.db_path), str(acfg.journal_path)) if os.path.exists(f_)})
+    ck("nor are the directories holding the study's data",
+       all((os.stat(str(d_)).st_mode & 0o007) == 0
+           for d_ in (acfg.labels_dir, acfg.queue_dir, acfg.cache_dir)),
+       {str(d_): oct(os.stat(str(d_)).st_mode & 0o777)
+        for d_ in (acfg.labels_dir, acfg.queue_dir, acfg.cache_dir)})
     ck("the accounts database and the signing key are not group readable",
        all((os.stat(f).st_mode & 0o077) == 0
            for f in (str(acfg.accounts_db), str(acfg.session_key_path))
@@ -1120,6 +1131,13 @@ def run(root=None, keep=False, bind_port=None):
               _vcl.get("/api/labels?annotator=all&limit=5").get_json()["labels"]))
     ck("staff can",
        gcl.get("/api/labels?annotator=all&limit=5").status_code == 200)
+
+    _an = _vcl.get("/api/analytics").get_json()
+    ck("a reviewer sees their own throughput and nobody else's",
+       all(r["annotator"] == "secmember" for r in (_an.get("by_annotator") or [])),
+       [r["annotator"] for r in (_an.get("by_annotator") or [])])
+    ck("staff see the whole roster",
+       len(gcl.get("/api/analytics").get_json().get("by_annotator") or []) >= 1)
 
     ck("a reviewer cannot reload the queues",
        _vcl.post("/api/reload", json={}, headers={"X-CSRF-Token": _vtok}

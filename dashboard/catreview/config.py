@@ -79,8 +79,16 @@ class Config:
         self.jpeg_quality = 86
 
     def ensure_dirs(self):
+        # 0750, not the 0775 this box's umask produces: the queue files, the
+        # annotation database, the exports and the rendered crops are all
+        # derived from participant imagery, and none of them has a reader
+        # outside the lab group.
         for d in (self.queue_dir, self.labels_dir, self.export_dir, self.cache_dir):
             d.mkdir(parents=True, exist_ok=True)
+            try:
+                d.chmod(0o750)
+            except OSError:
+                pass
         self.auth_dir.mkdir(parents=True, exist_ok=True)
         try:
             self.auth_dir.chmod(0o700)

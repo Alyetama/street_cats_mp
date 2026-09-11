@@ -346,6 +346,15 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                             annotator=who(),
                             days=_int(request.args.get("days"), 30, lo=1, hi=365),
                             agreement_for=request.args.get("agreement_for", "all"))
+        # by_annotator is the reviewer roster with a count and a last-active
+        # time per person: who is working, how much, and when they last were.
+        # That is staff reporting, and on a study with student annotators it
+        # is also everyone's productivity visible to their peers. A reviewer
+        # gets their own row and nobody else's.
+        if not staff():
+            me = who()
+            a["by_annotator"] = [r for r in (a.get("by_annotator") or [])
+                                 if r.get("annotator") == me]
         # the report names absolute directories, so reviewers get the count
         # (their pictures ARE broken and they should be told) without the paths
         bad = image_root_report()
