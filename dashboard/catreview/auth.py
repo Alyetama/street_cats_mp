@@ -535,6 +535,10 @@ def install(app, cfg, store, labels=None):
             resp.headers.setdefault(
                 "Strict-Transport-Security",
                 "max-age=%d; includeSubDomains" % HSTS_MAX_AGE)
+        # "Werkzeug/3.1.8 Python/3.14.4" tells a scanner exactly which
+        # advisories to try. A reverse proxy usually rewrites it; do not
+        # depend on one being there.
+        resp.headers["Server"] = "catreview"
         if request.path in ("/login",) or request.path.startswith("/invite/"):
             resp.headers["Cache-Control"] = "no-store"
         return resp

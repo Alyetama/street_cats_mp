@@ -30,6 +30,7 @@ from catreview.db import LabelStore                         # noqa: E402
 from catreview.export import export_all                     # noqa: E402
 from catreview.queues import load_into                      # noqa: E402
 from catreview.accounts import Accounts, AccountError        # noqa: E402
+from catreview.config import DEFAULT_PORT as DEFAULT_SERVE_PORT_HINT  # noqa: E402
 
 
 def _cfg(a):
@@ -39,6 +40,51 @@ def _cfg(a):
         cfg.db_path = os.path.abspath(a.db)
     cfg.ensure_dirs()
     return cfg
+
+
+LOOPBACK = ("127.0.0.1", "::1", "localhost", "")
+ENV_ALLOW_DEV_PUBLIC = "CATDASH_DEV_SERVER_PUBLIC"
+
+
+def _check_public_bind(host):
+    """Refuse to put Werkzeug's development server on a public interface.
+
+    app.run() is the DEVELOPMENT server: one process, no request limits, no
+    slow-client protection, and its own documentation says not to serve with
+    it. Bound to 127.0.0.1 behind a reverse proxy that terminates TLS, that is
+    fine and is how this is meant to run. Bound to 0.0.0.0 it is the whole
+    internet talking to it directly, in plaintext.
+
+    Overridable, because a refusal you cannot get past is a refusal people
+    work around by editing the source.
+    """
+    if host in LOOPBACK:
+        return
+    if os.environ.get(ENV_ALLOW_DEV_PUBLIC, "").strip().lower() in ("1", "true", "yes"):
+        print("\nWARNING: serving on %s with Werkzeug's development server "
+              "because %s is set.\n" % (host, ENV_ALLOW_DEV_PUBLIC))
+        return
+    raise SystemExit(
+        "refusing to bind %s.\n"
+        "\n"
+        "  app.run() here is Werkzeug's DEVELOPMENT server. It is single\n"
+        "  process, has no request or slow-client limits, and is not meant to\n"
+        "  face the internet.\n"
+        "\n"
+        "  For a public deployment, bind loopback and put a real server in\n"
+        "  front of it:\n"
+        "\n"
+        "      waitress-serve --listen 127.0.0.1:%d --call catreview.app:create_app\n"
+        "\n"
+        "  with nginx or Caddy terminating TLS and proxying to it, and\n"
+        "\n"
+        "      CATDASH_FORCE_HTTPS=1    cookies Secure, HSTS, http redirected\n"
+        "      CATDASH_TRUSTED_PROXY=1  believe X-Forwarded-Proto/For from it\n"
+        "\n"
+        "  set in the app's environment.\n"
+        "\n"
+        "  To override anyway: %s=1"
+        % (host, DEFAULT_SERVE_PORT_HINT, ENV_ALLOW_DEV_PUBLIC))
 
 
 def cmd_serve(a):
@@ -67,6 +113,7 @@ def cmd_serve(a):
         print("  Their pictures will answer 403. Serve them by adding the directory:")
         print("    CATDASH_IMAGE_ROOTS=%s %s serve ...\n"
               % (os.pathsep.join(sorted({r["prefix"] for r in bad})), sys.argv[0]))
+    _check_public_bind(a.host)
     print("catreview %s  schema %s" % (__version__, SCHEMA_VERSION))
     print("  db     %s" % cfg.db_path)
     print("  queues %s" % cfg.queue_dir)

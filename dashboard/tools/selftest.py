@@ -1037,6 +1037,9 @@ def run(root=None, keep=False, bind_port=None):
                          ("X-Frame-Options", "DENY"),
                          ("Referrer-Policy", "same-origin")):
         ck("%s is set" % _name, _h.get(_name) == _want, _h.get(_name))
+    ck("the server banner does not name the framework and its version",
+       "Werkzeug" not in (_h.get("Server") or "") and "Python" not in (_h.get("Server") or ""),
+       _h.get("Server"))
     _csp = _h.get("Content-Security-Policy") or ""
     ck("a Content-Security-Policy is sent", bool(_csp), _csp[:60])
     ck("it allows no inline or third-party script",

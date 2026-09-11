@@ -1,0 +1,25 @@
+# Pinned to what this dashboard is running on today. `pip install -r` against a
+# fresh environment reproduces it; `pip list --outdated` against this file is
+# how you find out that one of them has a security release.
+#
+# There was no manifest at all before, so "which version of Werkzeug is this
+# serving" had no answer that did not involve logging into the box.
+Flask==3.1.3
+Werkzeug==3.1.8
+Jinja2==3.1.6
+MarkupSafe==3.0.3
+itsdangerous==2.2.0
+click==8.3.3
+pillow==12.2.0
+pandas==3.0.2
+pyarrow==25.0.0
+
+# Serving. The app.run() in run_dashboard.py is Werkzeug's DEVELOPMENT server:
+# single process, no request limits, no slow-client protection, and its own
+# documentation says not to use it in production. For the public deployment run
+# a real WSGI server behind a TLS-terminating reverse proxy:
+#
+#   waitress-serve --listen 127.0.0.1:8611 --call catreview.app:create_app
+#
+# or gunicorn. Both are deliberately left out of the pins above so this file
+# stays the set of things the app itself imports.
