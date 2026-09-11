@@ -16,6 +16,16 @@ function filters() {
   return p;
 }
 
+function closeTrays(except) {
+  document.querySelectorAll('#an-grid .actions.relabel').forEach(t => {
+    if (t === except) return;
+    t.hidden = true;
+    const tog = t.previousElementSibling
+      && t.previousElementSibling.querySelector('[aria-expanded]');
+    if (tog) { tog.setAttribute('aria-expanded', 'false'); tog.classList.remove('on'); }
+  });
+}
+
 function when(iso) {
   return (iso || '').replace('T', ' ').replace('+00:00', 'Z');
 }
@@ -73,11 +83,42 @@ function card(r) {
 
   const bar = document.createElement('div');
   bar.className = 'actions';
+
+  // The alternatives live behind a button rather than sitting on every card.
+  // Four coloured controls per card, sixty cards to a page, is 240 buttons
+  // competing with the pictures they are about -- and every one of them writes
+  // to the study on a single click. Asking first makes the correction
+  // deliberate; the tray is the "are you sure" that a relabel never had.
+  const tray = document.createElement('div');
+  tray.className = 'actions relabel';
+  tray.hidden = true;
+
   if (!isFrame) {
+    const toggle = document.createElement('button');
+    toggle.className = 'btn';
+    toggle.type = 'button';
+    toggle.textContent = 'Change label';
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.title = 'Show the other labels this can be changed to';
+    toggle.onclick = () => {
+      const open = tray.hidden;
+      // one tray at a time: sixty cards with their trays down is a wall
+      closeTrays();
+      tray.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.classList.toggle('on', open);
+      if (open) {
+        const first = tray.querySelector('.btn');
+        if (first) first.focus();
+      }
+    };
+    bar.appendChild(toggle);
+
     for (const v of CR.LABELS) {
       if (v === r.label) continue;
       const b = document.createElement('button');
       b.className = 'btn';
+      b.type = 'button';
       // the hue is the mark, never the label: a class colour is stepped for a
       // swatch on this surface, not for 11px text on a lifted control
       b.style.borderColor = CR.color(v);
@@ -103,11 +144,15 @@ function card(r) {
           reload();
         } catch (e) { CR.flash('Relabel failed: ' + e.message, 4000, true); b.disabled = false; }
       };
-      bar.appendChild(b);
+      tray.appendChild(b);
     }
   }
+
+  // withdraw sits beside Change label, not inside the tray: it is the other
+  // thing you might do to this row, not one of the labels you might pick
   const del = document.createElement('button');
   del.className = 'btn ghost'; del.textContent = 'withdraw';
+  del.type = 'button';
   del.onclick = async () => {
     if (!confirm('Withdraw your label on ' + r.cand_id +
       '? The candidate returns to the review queue.')) return;
@@ -120,6 +165,7 @@ function card(r) {
   };
   bar.appendChild(del);
   d.appendChild(bar);
+  d.appendChild(tray);
   return d;
 }
 
@@ -303,6 +349,13 @@ document.addEventListener('DOMContentLoaded', () => {
     el(id) && el(id).addEventListener('change', () => { offset = 0; reload(); }));
   // this whole page is scoped to "me", so a change of identity re-runs it
   document.addEventListener('catdash:annotator', () => { offset = 0; reload(); });
+  // a tray is a transient choice: Escape drops it, and so does clicking away
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeTrays();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest || !e.target.closest('.acard')) closeTrays();
+  });
   el('an-prev').onclick = () => { offset = Math.max(0, offset - PAGE); reload(); };
   el('an-next').onclick = () => { if (offset + PAGE < total) { offset += PAGE; reload(); } };
   reload();

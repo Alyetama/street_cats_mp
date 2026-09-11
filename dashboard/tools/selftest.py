@@ -426,6 +426,20 @@ def run(root=None, keep=False, bind_port=None):
     ck("the readout leads with the filtered number when one is set",
        "left in this filter" in _cjs)
 
+    # ---- relabelling is a deliberate act, not a row of live buttons ----
+    _aj = (_js / "annotations.js").read_text(encoding="utf-8")
+    ck("the alternatives sit behind a Change label button",
+       "'Change label'" in _aj and "aria-expanded" in _aj
+       and "tray.hidden = true" in _aj)
+    ck("withdraw stays beside it rather than inside the tray",
+       _aj.index("bar.appendChild(del)") > _aj.index("tray.appendChild(b)"))
+    ck("the label options are appended to the tray, not the visible bar",
+       "tray.appendChild(b);" in _aj and "bar.appendChild(b);" not in _aj)
+    ck("only one tray is open at a time",
+       "function closeTrays(" in _aj and "closeTrays();" in _aj)
+    ck("and a tray closes on Escape or a click away",
+       "e.key === 'Escape'" in _aj and "closest('.acard')" in _aj)
+
     # ---- the undo toast ----
     # The stacking and the five-second expiry are exercised directly against
     # common.js elsewhere; these keep the contract it depends on from drifting.
