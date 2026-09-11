@@ -1126,6 +1126,11 @@ def run(root=None, keep=False, bind_port=None):
                          ("X-Frame-Options", "DENY"),
                          ("Referrer-Policy", "same-origin")):
         ck("%s is set" % _name, _h.get(_name) == _want, _h.get(_name))
+    _rd = (Path(__file__).resolve().parent.parent / "run_dashboard.py").read_text(
+        encoding="utf-8")
+    ck("the http server's own Server: banner is suppressed too",
+       "WSGIRequestHandler.server_version" in _rd
+       and 'WSGIRequestHandler.sys_version = ""' in _rd)
     ck("the server banner does not name the framework and its version",
        "Werkzeug" not in (_h.get("Server") or "") and "Python" not in (_h.get("Server") or ""),
        _h.get("Server"))
@@ -1225,6 +1230,27 @@ def run(root=None, keep=False, bind_port=None):
     ck("staff can",
        gcl.get("/api/labels?annotator=all&limit=5").status_code == 200)
 
+    # source_path is the absolute path of the parquet a queue came from. It is
+    # never rendered, so it was invisible on the page and survived the pass
+    # that took paths out of /api/config and the task payload -- queues()
+    # selects q.* and neither caller named its columns.
+    _mq = _vcl.get("/api/queues").get_json()["queues"]
+    ck("a reviewer's queue list carries no path or file metadata",
+       _mq and not any(k in _mq[0] for k in ("source_path", "file_mtime",
+                                             "file_size")),
+       sorted(_mq[0]) if _mq else "no queues")
+    ck("and it still carries what the page draws",
+       _mq and "queue_name" in _mq[0] and "n_tasks" in _mq[0])
+    ck("staff still get the path",
+       "source_path" in gcl.get("/api/queues").get_json()["queues"][0])
+    _aq = _vcl.get("/api/analytics").get_json().get("queues") or []
+    ck("nor does the analytics copy of the same rows",
+       not any("source_path" in q_ for q_ in _aq), _aq[:1])
+
+    _mc2 = _vcl.get("/api/config").get_json()
+    ck("build and schema numbers are staff detail",
+       "version" not in _mc2 and "schema_version" not in _mc2, sorted(_mc2))
+
     _an = _vcl.get("/api/analytics").get_json()
     ck("a reviewer sees their own throughput and nobody else's",
        all(r["annotator"] == "secmember" for r in (_an.get("by_annotator") or [])),
@@ -1249,6 +1275,22 @@ def run(root=None, keep=False, bind_port=None):
            _other["annotator"] not in _vcl.delete(
                "/api/label/" + _other["cand_id"],
                headers={"X-CSRF-Token": _vtok}).get_data(as_text=True))
+
+    if _other:
+        ck("nor another reviewer's saved crop rectangle",
+           _vcl.get("/api/crop_window/" + _other["cand_id"]
+                    ).get_json()["saved_crop_box"] is None)
+        _ub = _vcl.post("/api/undo_batch", json={"cand_ids": [_other["cand_id"]]},
+                        headers={"X-CSRF-Token": _vtok})
+        ck("a refused sweep does not name which ids belong to somebody else",
+           _ub.status_code == 403 and "refused" not in _ub.get_json(),
+           sorted(_ub.get_json()))
+        ck("staff still get the itemised list",
+           "refused" in gcl.post("/api/undo_batch",
+                                 json={"cand_ids": [_other["cand_id"]]},
+                                 headers={"X-CSRF-Token": tok}).get_json()
+           or gcl.post("/api/undo_batch", json={"cand_ids": [_other["cand_id"]]},
+                       headers={"X-CSRF-Token": tok}).status_code == 200)
 
     ck("a reviewer cannot reload the queues",
        _vcl.post("/api/reload", json={}, headers={"X-CSRF-Token": _vtok}

@@ -91,6 +91,16 @@ def _check_public_bind(host):
 
 def cmd_serve(a):
     from catreview.app import create_app
+    # Werkzeug's request handler writes its own Server: line at the HTTP layer,
+    # underneath anything the app sets in a response header -- so the app was
+    # answering with BOTH "Server: catreview" and
+    # "Server: Werkzeug/3.1.8 Python/3.14.4", which is the pair of version
+    # numbers a scanner wants. The app-level header alone cannot suppress it,
+    # and the selftest could not see it because the test client never goes
+    # through the HTTP server.
+    from werkzeug.serving import WSGIRequestHandler
+    WSGIRequestHandler.server_version = "catreview"
+    WSGIRequestHandler.sys_version = ""
     cfg = _cfg(a)
     store = LabelStore(cfg.db_path, cfg.journal_path)
     if not a.no_import:

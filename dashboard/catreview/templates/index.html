@@ -4,8 +4,9 @@
   <div>
     <h1>Review progress</h1>
     <p class="sub" style="margin:0">
-      catreview {{ version }} · schema {{ schema_version }} · port {{ cfg.port }}.
-      The street_dogs_mp dashboard runs on {{ dogs_port }} — separate application, separate database.
+      {% if is_admin or not require_login %}catreview {{ version }} · schema {{ schema_version }} ·
+      port {{ cfg.port }}. The street_dogs_mp dashboard runs on {{ dogs_port }} — separate
+      application, separate database.{% endif %}
     </p>
   </div>
   <span class="grow"></span>

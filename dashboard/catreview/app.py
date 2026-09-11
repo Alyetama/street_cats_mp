@@ -197,8 +197,30 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         _EXISTS[path] = (ok, now)
         return ok
 
-    # Columns a reviewer never needs and that describe this machine rather
-    # than the picture. The browser reaches every image through /img/<view>/
+    # Columns on a queue row that describe this machine rather than the queue.
+    # source_path is the absolute path of the parquet the queue was loaded
+    # from -- the project root, the data layout and every queue filename --
+    # and it reached members through two routes that the earlier "paths stop
+    # being public" pass missed, because `queues()` selects q.* and neither
+    # caller named its columns. It is invisible on the page, which is exactly
+    # why it survived: it only ever showed up in the JSON.
+    OPERATIONAL_QUEUE_FIELDS = ("source_path", "file_mtime", "file_size")
+
+    def public_queues(rows=None):
+        """Queue rows as a reviewer may see them."""
+        rows = store.queues() if rows is None else rows
+        if staff():
+            return rows
+        out = []
+        for r in rows:
+            d = dict(r)
+            for k in OPERATIONAL_QUEUE_FIELDS:
+                d.pop(k, None)
+            out.append(d)
+        return out
+
+    # Columns a reviewer never needs and that describe this picture's machine
+    # rather than the picture. The browser reaches every image through /img/<view>/
     # <cand_id>; it has never read a path out of the payload.
     OPERATIONAL_FIELDS = ("frame_path", "crop_path")
 
@@ -242,14 +264,14 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     @app.route("/")
     def index():
         return render_template("index.html", cfg=cfg, stats=store.stats(),
-                               queues=store.queues(), version=__version__,
+                               queues=public_queues(), version=__version__,
                                schema_version=SCHEMA_VERSION,
                                dogs_port=DOGS_DASHBOARD_PORT)
 
     @app.route("/review")
     def review():
         return render_template("review.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               queues=store.queues(), version=__version__)
+                               queues=public_queues(), version=__version__)
 
     # /grid (grid triage) and /frames (frame boxes) were removed: neither
     # surface was used, and between them they had produced no annotations at
@@ -263,7 +285,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     @app.route("/annotations")
     def annotations():
         return render_template("annotations.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               queues=store.queues(), version=__version__)
+                               queues=public_queues(), version=__version__)
 
     @app.after_request
     def _no_store(resp):
@@ -321,8 +343,13 @@ def create_app(cfg=None, annotator="anon", require_login=True):
              "box_label_vocab": list(BOX_LABEL_VOCAB),
              "task_types": list(TASK_TYPES),
              "grid_thumb_px": cfg.grid_thumb_px,
-             "version": __version__,
-             "schema_version": store.schema_version()}
+             }
+        # The build and schema numbers tell a reviewer nothing and tell a
+        # scanner which advisories to try. Staff get them; the page does not
+        # render them for anyone else.
+        if staff():
+            d["version"] = __version__
+            d["schema_version"] = store.schema_version()
         # DEFAULT_ANNOTATOR is $USER on the server -- the operating-system
         # account the dashboard runs as. Nothing in the browser reads it (the
         # pages take the reviewer's name from the session, through the context
@@ -337,7 +364,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/queues")
     def api_queues():
-        return jsonify(queues=store.queues())
+        return jsonify(queues=public_queues())
 
     @app.route("/api/stats")
     def api_stats():
@@ -349,6 +376,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                             annotator=who(),
                             days=_int(request.args.get("days"), 30, lo=1, hi=365),
                             agreement_for=request.args.get("agreement_for", "all"))
+        a["queues"] = public_queues(a.get("queues") or [])
         # by_annotator is the reviewer roster with a count and a last-active
         # time per person: who is working, how much, and when they last were.
         # That is staff reporting, and on a study with student annotators it
@@ -409,7 +437,12 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             win, src = (0, 0, int(W), int(H)), (int(W), int(H))
         else:
             win, src = rend.context_window(t, pad)
+        # Same rule as existing_label on /api/task: a rectangle somebody else
+        # drew is their judgement about the picture, and handing it over both
+        # names their work and nudges the next reviewer toward it.
         label = store.get_label(cand_id)
+        if label and not staff() and label.get("annotator") != who():
+            label = None
         saved = None
         if label and label.get("crop_box"):
             try:
@@ -435,7 +468,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             return refusal
         body = request.get_json(silent=True) or {}
         rep = load_into(store, cfg.queue_dir, only=body.get("queue"))
-        return jsonify(loaded=rep, queues=store.queues())
+        return jsonify(loaded=rep, queues=public_queues())
 
     def _batch(queue, task_type, source_pool, annotator, n, exclude=None,
                include_skipped=False, lease_head=True, lease_all=False,
@@ -624,9 +657,16 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             else:
                 keep.append(c)
         if refused:
-            return jsonify(ok=False, refused=refused,
-                           error="%d of those annotations were made by somebody "
-                                 "else" % len(refused)), 403
+            # The ids are echoed back only to staff. To a member the list is an
+            # oracle: post 200 candidate ids, read off exactly which ones carry
+            # somebody else's label, and repeat -- a map of who has annotated
+            # what, 200 at a time, from an endpoint that refuses the write.
+            body = {"ok": False,
+                    "error": "%d of those annotations were made by somebody "
+                             "else" % len(refused)}
+            if staff():
+                body["refused"] = refused
+            return jsonify(body), 403
         removed = [c for c in keep if store.delete_label(c, annotator=a) is not None]
         return jsonify(ok=True, removed=removed,
                        stats=store.counts(b.get("queue"), b.get("task_type"), a))
