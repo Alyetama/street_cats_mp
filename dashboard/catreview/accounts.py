@@ -1002,6 +1002,22 @@ class Accounts:
         return out
 
     # -- login throttling --------------------------------------------------
+    #
+    # Two keys, not one. The address answers "is this machine guessing"; the
+    # account answers "is this account being guessed at", which is the question
+    # a password spray from a thousand addresses asks and an address-only
+    # counter never hears. They are separate rows so that locking one never
+    # locks the other -- an account under attack must not become a way to lock
+    # its owner out for ever, which is why the account key's ceiling is lower.
+    @staticmethod
+    def account_key(username):
+        return "user:" + normalise_username(username)
+
+    def locked_for_any(self, *sources, **kw):
+        """The longest wait any of these keys imposes."""
+        now = kw.get("now")
+        return max([self.locked_for(s, now=now) for s in sources if s] or [0])
+
     def locked_for(self, source, now=None):
         """Seconds this source must wait, or 0."""
         now = int(time.time() if now is None else now)

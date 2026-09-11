@@ -843,6 +843,17 @@ def run(root=None, keep=False, bind_port=None):
         pass
     gapp = create_app(acfg, annotator="anon", require_login=True)
     gcl = gapp.test_client()
+    def _gate(c, path="/login"):
+        """Fetch a sign-in page and read its gate token, as a browser does.
+
+        /login and /invite are public, so before_request never CSRF-checks
+        them. They carry their own token, paired with an HttpOnly cookie, and
+        a POST without the pair is refused.
+        """
+        page = c.get(path).get_data(as_text=True)
+        m = _re.search(r'name="gate" value="([^"]*)"', page)
+        return m.group(1) if m else ""
+
 
     ck("every page is behind the gate",
        all(gcl.get(p_).status_code in (302, 303) for p_ in ("/", "/review", "/grid",
@@ -858,11 +869,15 @@ def run(root=None, keep=False, bind_port=None):
        all("128049" not in (_tpl / f).read_text(encoding="utf-8")
            and 'rel="icon"' not in (_tpl / f).read_text(encoding="utf-8")
            for f in ("base.html", "login.html")))
-    ck("a wrong password is refused",
-       gcl.post("/login", data={"username": "boss", "password": "nope"}).status_code == 401)
-    ck("the right password signs in",
+    ck("a sign-in posted without the page's gate token is refused",
        gcl.post("/login", data={"username": "boss",
-                                "password": "imported-password-9"}).status_code in (302, 303))
+                                "password": "imported-password-9"}).status_code == 403)
+    ck("a wrong password is refused",
+       gcl.post("/login", data={"username": "boss", "password": "nope",
+                                "gate": _gate(gcl)}).status_code == 401)
+    ck("the right password signs in",
+       gcl.post("/login", data={"username": "boss", "password": "imported-password-9",
+                                "gate": _gate(gcl)}).status_code in (302, 303))
     ck("and the pages open once signed in", gcl.get("/review").status_code == 200)
 
     page = gcl.get("/review").get_data(as_text=True)
@@ -898,9 +913,15 @@ def run(root=None, keep=False, bind_port=None):
     icl = gapp.test_client()
     ck("a bad invite token is refused", icl.get("/invite/" + "z" * 43).status_code == 410)
     ck("a good one opens", icl.get("/invite/" + itok).status_code == 200)
+    ck("redeeming an invitation from another site is refused",
+       gapp.test_client().post("/invite/" + itok,
+                               data={"username": "hijack",
+                                     "password": "purple-mango-77"}).status_code == 403
+       and astore.by_name("hijack") is None)
     ck("redeeming it creates the account and signs them in",
-       icl.post("/invite/" + itok, data={"username": "fieldhand",
-                                         "password": "purple-mango-77"}).status_code in (302, 303)
+       icl.post("/invite/" + itok,
+                data={"username": "fieldhand", "password": "purple-mango-77",
+                      "gate": _gate(icl, "/invite/" + itok)}).status_code in (302, 303)
        and icl.get("/review").status_code == 200)
     ck("an invite cannot be redeemed twice",
        gapp.test_client().get("/invite/" + itok).status_code == 410)
@@ -941,9 +962,16 @@ def run(root=None, keep=False, bind_port=None):
 
     # login throttling
     tcl = gapp.test_client()
-    codes = [tcl.post("/login", data={"username": "boss", "password": "wrong%d" % i}
-                      ).status_code for i in range(9)]
+    codes = [tcl.post("/login", data={"username": "boss", "password": "wrong%d" % i,
+                                      "gate": _gate(tcl)}).status_code for i in range(9)]
     ck("repeated failures are throttled", 429 in codes, codes)
+    # The account is counted separately from the address, so a spray across
+    # many addresses still lands on the account being guessed at.
+    _rows = {r["source"] for r in astore.conn().execute("SELECT source FROM throttle")}
+    ck("failures are counted against the account, not only the address",
+       any(x.startswith("user:") for x in _rows) and any(not x.startswith("user:")
+                                                         for x in _rows),
+       sorted(_rows))
     # every test client shares one source address, so the lock this just earned
     # would refuse the sign-ins the checks below need
     astore.conn().execute("DELETE FROM throttle")
@@ -962,7 +990,7 @@ def run(root=None, keep=False, bind_port=None):
 
     def _signin(u, pw):
         c = gapp.test_client()
-        c.post("/login", data={"username": u, "password": pw})
+        c.post("/login", data={"username": u, "password": pw, "gate": _gate(c)})
         t = _re.search(r'name="csrf-token" content="([^"]*)"',
                        c.get("/review").get_data(as_text=True)).group(1)
         return c, t
@@ -1181,12 +1209,26 @@ def run(root=None, keep=False, bind_port=None):
     # ---- a cross-site form cannot sign somebody in ----
     xcl = gapp.test_client()
     ck("a sign-in posted from another site is refused",
-       xcl.post("/login", data={"username": "secother", "password": "amber-lantern-88"},
+       xcl.post("/login", data={"username": "secother", "password": "amber-lantern-88",
+                                "gate": _gate(xcl)},
                 headers={"Origin": "http://evil.example"}).status_code == 403)
-    ck("and one posted from this page is not",
+    # `Origin: null` is what a sandboxed iframe and a data: document send. The
+    # old check parsed it to an empty netloc and then compared our host against
+    # our host, so it passed.
+    ncl = gapp.test_client()
+    ck("nor one claiming a null origin",
+       ncl.post("/login", data={"username": "secother", "password": "amber-lantern-88",
+                                "gate": _gate(ncl)},
+                headers={"Origin": "null"}).status_code == 403)
+    ck("nor one with no gate token at all, whatever its headers say",
        gapp.test_client().post(
            "/login", data={"username": "secother",
-                           "password": "amber-lantern-88"}).status_code in (302, 303))
+                           "password": "amber-lantern-88"}).status_code == 403)
+    _gcl2 = gapp.test_client()
+    ck("and one posted from this page is not",
+       _gcl2.post("/login", data={"username": "secother",
+                                  "password": "amber-lantern-88",
+                                  "gate": _gate(_gcl2)}).status_code in (302, 303))
 
     # ---- deleting the last account with dependents does not blow up ----
     lone = Accounts(str(Path(root) / "lone.sqlite"))

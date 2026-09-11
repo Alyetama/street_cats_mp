@@ -13,6 +13,10 @@
     {% if error %}<div class="stale" role="alert"><b>{{ error }}</b></div>{% endif %}
     <form method="post" action="/login" autocomplete="on">
       <input type="hidden" name="next" value="{{ next }}">
+      {# paired with the short-lived HttpOnly catdash_gate cookie: a page on
+         another site can make the browser post this form, but it can neither
+         read that cookie nor compute this value from it #}
+      <input type="hidden" name="gate" value="{{ gate }}">
       <label class="micro" for="username">username</label>
       <input class="gateinput" id="username" name="username" autocomplete="username"
              autocapitalize="off" autocorrect="off" spellcheck="false" required autofocus>

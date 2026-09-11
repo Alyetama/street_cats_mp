@@ -16,6 +16,7 @@
         it is written into every label you make and cannot be changed afterwards.</p>
       {% if error %}<div class="stale" role="alert"><b>{{ error }}</b></div>{% endif %}
       <form method="post" action="/invite/{{ token }}">
+        <input type="hidden" name="gate" value="{{ gate }}">
         <label class="micro" for="username">username</label>
         <input class="gateinput" id="username" name="username" required autofocus
                autocapitalize="off" autocorrect="off" spellcheck="false"

@@ -56,6 +56,16 @@ MAX_COOKIE = 4096
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_FIELD = "csrf"
 
+# The gate's own CSRF, for the two forms that are posted by people who do not
+# have a session yet: sign-in and invitation redemption. A random nonce goes
+# in a short-lived HttpOnly cookie and its HMAC goes in the form; a page on
+# another site can make the browser post, but it can neither read the cookie
+# nor compute the MAC, so it cannot produce a matching pair.
+GATE_COOKIE = "catdash_gate"
+GATE_LABEL = b"catreview-gate-v1"
+GATE_FIELD = "gate"
+GATE_TTL = 3600
+
 # Forwarded headers are a client's claim until a proxy you control rewrote
 # them. Set CATDASH_TRUSTED_PROXY=1 only when this app is served behind a
 # reverse proxy that sets X-Forwarded-Proto and X-Forwarded-For itself, and
@@ -315,6 +325,55 @@ def _clear_cookie(resp):
     return resp
 
 
+def gate_token(nonce, key_path):
+    return _b64(_mac(GATE_LABEL, (nonce or "").encode("ascii"), key_path))
+
+
+def gate_ok(key_path):
+    """Whether this POST carries a form token matching its own gate cookie."""
+    nonce = request.cookies.get(GATE_COOKIE, "")
+    given = request.form.get(GATE_FIELD) or ""
+    if not nonce or not given:
+        return False
+    return hmac.compare_digest(str(given), gate_token(nonce, key_path))
+
+
+def _set_gate(resp, nonce):
+    resp.set_cookie(GATE_COOKIE, nonce, max_age=GATE_TTL, httponly=True,
+                    samesite="Lax", secure=over_https(), path="/")
+    return resp
+
+
+def same_origin_post():
+    """Whether this POST came from a page on this site.
+
+    The old test was `if origin:` then compare `(o.netloc or h.netloc)` against
+    our host. Two ways through it, both reachable from an attacker's page:
+
+      * `Origin: null` -- what a sandboxed iframe or a data: document sends --
+        parses to an empty netloc, so `o.netloc or h.netloc` became OUR host
+        and the comparison passed;
+      * no Origin and no Referer at all, which the branch skipped entirely.
+
+    This is now the SECOND lock rather than the only one. A header that is
+    present and wrong is refused here; a header that is absent proves nothing
+    either way, and the gate token -- which does not depend on headers at all,
+    and so cannot be stripped by a privacy extension -- is what actually
+    decides. `Origin: null` counts as present and wrong.
+    """
+    from urllib.parse import urlsplit
+    host = urlsplit(request.host_url).netloc
+    origin = request.headers.get("Origin") or ""
+    if origin:
+        if origin.lower() == "null":
+            return False
+        return urlsplit(origin).netloc == host
+    referer = request.headers.get("Referer") or ""
+    if referer:
+        return urlsplit(referer).netloc == host
+    return True
+
+
 def client_source():
     """What login throttling counts against.
 
@@ -495,37 +554,59 @@ def install(app, cfg, store, labels=None):
             return redirect(_safe_next(request.args.get("next")))
         nxt = _safe_next(request.args.get("next") or request.form.get("next"))
         if request.method == "GET":
-            return render_template("login.html", cfg=cfg, next=nxt, error=None,
-                                   n_users=store.count())
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
+                "login.html", cfg=cfg, next=nxt, error=None, n_users=store.count(),
+                gate=gate_token(nonce, key_path))), nonce)
         # /login is public, so the CSRF gate never ran for it. Without this a
         # page anywhere could auto-submit a login form and silently put a
         # reviewer into an account the attacker controls, where their work
         # would be recorded under the attacker's name.
-        origin = request.headers.get("Origin") or request.headers.get("Referer") or ""
-        if origin:
-            from urllib.parse import urlsplit
-            o, h = urlsplit(origin), urlsplit(request.host_url)
-            if (o.netloc or h.netloc) != h.netloc:
-                return render_template(
-                    "login.html", cfg=cfg, next=nxt, n_users=store.count(),
-                    error="That sign-in did not come from this page. Try again here."), 403
-        source = client_source()
-        wait = store.locked_for(source)
-        if wait:
-            return render_template(
+        # /login is public, so the CSRF gate in before_request never ran for it.
+        # Without this a page anywhere could auto-submit a login form and
+        # silently put a reviewer into an account the attacker controls, where
+        # their work would be recorded under the attacker's name.
+        if not (gate_ok(key_path) and same_origin_post()):
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
                 "login.html", cfg=cfg, next=nxt, n_users=store.count(),
-                error="Too many attempts. Try again in %d seconds." % wait), 429
+                gate=gate_token(nonce, key_path),
+                error="That sign-in did not come from this page. Try again here."),
+                403), nonce)
+        source = client_source()
         username = (request.form.get("username") or "").strip()
         password = request.form.get("password") or ""
+        # Counted against the address AND the account. An address-only counter
+        # is both too strict and too loose behind a proxy: every visitor shares
+        # one row, so one stranger locks the class out, and a spray across many
+        # accounts is never attributed to any of them.
+        akey = acct.Accounts.account_key(username) if username else None
+        wait = store.locked_for_any(source, akey)
+        if wait:
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
+                "login.html", cfg=cfg, next=nxt, n_users=store.count(),
+                gate=gate_token(nonce, key_path),
+                error="Too many attempts. Try again in %d seconds." % wait),
+                429), nonce)
         user = store.verify_password(username, password)
         if not user:
             store.note_failure(source)
+            if akey:
+                store.note_failure(akey)
             # one message for both halves: which of the two was wrong is
             # exactly what a person guessing wants to learn
-            return render_template(
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
                 "login.html", cfg=cfg, next=nxt, n_users=store.count(),
-                error="That username and password do not match an account."), 401
+                gate=gate_token(nonce, key_path),
+                error="That username and password do not match an account."),
+                401), nonce)
+        # only this address and this account are forgiven; a successful login
+        # by one student must not reset the counter for everybody behind the
+        # same proxy address, which is what a single shared key did
         store.clear_failures(source)
+        store.clear_failures(acct.Accounts.account_key(user["username"]))
         store.note_login(user["id"])
         value, ttl = mint(user, key_path)
         return _set_cookie(make_response(redirect(nxt)), value, ttl)
@@ -553,15 +634,24 @@ def install(app, cfg, store, labels=None):
             return render_template("invite.html", cfg=cfg, token=token, invite=None,
                                    error="That invitation has been used, revoked or "
                                          "has expired."), 410
+        def _invite_page(error=None, status=200):
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
+                "invite.html", cfg=cfg, token=token, invite=inv, error=error,
+                gate=gate_token(nonce, key_path)), status), nonce)
+
         if request.method == "GET":
-            return render_template("invite.html", cfg=cfg, token=token, invite=inv,
-                                   error=None)
+            return _invite_page()
+        # /invite/<token> is public too, so the same two locks as /login: a
+        # page elsewhere must not be able to redeem somebody's invitation into
+        # an account whose password the attacker chose.
+        if not (gate_ok(key_path) and same_origin_post()):
+            return _invite_page("That did not come from this page. Try again here.", 403)
         try:
             user = store.redeem_invite(token, request.form.get("username"),
                                        request.form.get("password"))
         except acct.AccountError as e:
-            return render_template("invite.html", cfg=cfg, token=token, invite=inv,
-                                   error=str(e)), 400
+            return _invite_page(str(e), 400)
         store.note_login(user["id"])
         value, ttl = mint(user, key_path)
         return _set_cookie(make_response(redirect(url_for("index"))), value, ttl)
