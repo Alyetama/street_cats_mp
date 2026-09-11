@@ -1168,6 +1168,24 @@ def run(root=None, keep=False, bind_port=None):
     ck("staff see the whole roster",
        len(gcl.get("/api/analytics").get_json().get("by_annotator") or []) >= 1)
 
+    _other = lstore.conn().execute(
+        "SELECT cand_id, annotator FROM labels WHERE annotator<>'secmember' LIMIT 1"
+    ).fetchone()
+    if _other:
+        _tp = _vcl.get("/api/task/" + _other["cand_id"]).get_json()
+        ck("a reviewer is not shown who else judged a candidate, or how",
+           (_tp["task"]["existing_label"] or {}).get("annotator") is None
+           and (_tp["task"]["existing_label"] or {}).get("label") is None,
+           _tp["task"]["existing_label"])
+        ck("staff still see the whole row",
+           gcl.get("/api/task/" + _other["cand_id"]
+                   ).get_json()["task"]["existing_label"]["annotator"]
+           == _other["annotator"])
+        ck("and a refusal does not name the reviewer either",
+           _other["annotator"] not in _vcl.delete(
+               "/api/label/" + _other["cand_id"],
+               headers={"X-CSRF-Token": _vtok}).get_data(as_text=True))
+
     ck("a reviewer cannot reload the queues",
        _vcl.post("/api/reload", json={}, headers={"X-CSRF-Token": _vtok}
                  ).status_code == 403)

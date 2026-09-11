@@ -481,7 +481,15 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         if not t:
             abort(404)
         p = task_payload(t)
-        p["existing_label"] = store.get_label(cand_id)
+        # Another reviewer's verdict, and their name, handed over one cand_id
+        # at a time. That is the same disclosure /api/labels?annotator=all was
+        # closed for, and on a study where the paper reports inter-annotator
+        # agreement, showing a reviewer what somebody else decided is also a
+        # way to contaminate the measurement.
+        existing = store.get_label(cand_id)
+        if existing and not staff() and existing.get("annotator") != who():
+            existing = {"cand_id": cand_id, "labelled_by_someone_else": True}
+        p["existing_label"] = existing
         return jsonify(task=p)
 
     @app.route("/api/label", methods=["POST"])
@@ -614,8 +622,8 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                 keep.append(c)
         if refused:
             return jsonify(ok=False, refused=refused,
-                           error="%d of those annotations belong to somebody else"
-                                 % len(refused)), 403
+                           error="%d of those annotations were made by somebody "
+                                 "else" % len(refused)), 403
         removed = [c for c in keep if store.delete_label(c, annotator=a) is not None]
         return jsonify(ok=True, removed=removed,
                        stats=store.counts(b.get("queue"), b.get("task_type"), a))
@@ -725,9 +733,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             return None
         if prev.get("annotator") == actor:
             return None
-        return ("%s is already annotated by %s; ask an administrator to "
-                "adjudicate rather than writing over it"
-                % (cand_id, prev.get("annotator")))
+        return ("%s is already annotated by somebody else; ask an "
+                "administrator to adjudicate rather than writing over it"
+                % cand_id)
 
     def _may_withdraw(cand_id):
         """A label belongs to whoever made it.
@@ -742,9 +750,12 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             return None, (jsonify(ok=False, error="no label on %s" % cand_id), 404)
         if app.config["REQUIRE_LOGIN"] and not authmod.is_admin():
             if prev.get("annotator") != who():
+                # Named the other reviewer, to anyone who could guess a
+                # cand_id: a way to enumerate the roster one refusal at a time.
                 return None, (jsonify(
                     ok=False,
-                    error="that annotation belongs to %s" % prev.get("annotator")), 403)
+                    error="that annotation was made by somebody else; only its "
+                          "author or an administrator can withdraw it"), 403)
         return prev, None
 
     @app.route("/api/label/<cand_id>", methods=["DELETE"])
