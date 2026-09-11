@@ -1135,9 +1135,10 @@ def run(root=None, keep=False, bind_port=None):
        "db" in gcl.get("/healthz").get_json())
 
     _mc = _vcl.get("/api/config").get_json()
-    ck("a reviewer's /api/config carries no filesystem paths",
+    ck("a reviewer's /api/config carries no filesystem paths or host detail",
        not any(k in _mc for k in ("db_path", "accounts_db", "root", "queue_dir",
-                                  "cache_dir", "export_dir", "image_roots")),
+                                  "cache_dir", "export_dir", "image_roots",
+                                  "annotator")),
        sorted(_mc))
     ck("and still carries what the page renders with",
        _mc.get("label_vocab") and _mc.get("grid_thumb_px"))

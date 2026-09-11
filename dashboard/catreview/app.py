@@ -324,8 +324,13 @@ def create_app(cfg=None, annotator="anon", require_login=True):
              "task_types": list(TASK_TYPES),
              "grid_thumb_px": cfg.grid_thumb_px,
              "version": __version__,
-             "schema_version": store.schema_version(),
-             "annotator": app.config["DEFAULT_ANNOTATOR"]}
+             "schema_version": store.schema_version()}
+        # DEFAULT_ANNOTATOR is $USER on the server -- the operating-system
+        # account the dashboard runs as. Nothing in the browser reads it (the
+        # pages take the reviewer's name from the session, through the context
+        # processor), and with accounts on it is never used for a write.
+        if staff():
+            d["annotator"] = app.config["DEFAULT_ANNOTATOR"]
         if staff():
             d.update(cfg.as_dict())
             d.update(image_roots=[str(x) for x in cfg.image_roots],
