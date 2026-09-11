@@ -34,6 +34,16 @@ SCHEMA_10_SQL = SCHEMA_SQL.replace(",\n    crop_box     TEXT", "")
 CHECKS = []
 
 
+def _probe_dims(path):
+    """(w, h) of a rendered cache file, for the size-bound checks."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return im.size
+    except Exception:
+        return (0, 0)
+
+
 def _raises(fn, exc):
     """True when calling fn raises exc. Used by the policy checks below."""
     try:
@@ -975,6 +985,21 @@ def run(root=None, keep=False, bind_port=None):
     ck("the owner still can", _inv.status_code in (302, 303)
        and "/login" not in (_inv.headers.get("Location") or ""),
        _inv.headers.get("Location"))
+
+    # ---- the picture routes are bounded ----
+    _icl, _itok = _signin("secmember", "gentle-meadow-71")
+    _ic = _icl.get("/api/next?task_type=crop_label&n=1").get_json()["tasks"][0]["cand_id"]
+    _before = len(list(Path(acfg.cache_dir).rglob("*.jpg")))
+    for _w in (99999, 1000000, -5):
+        _icl.get("/img/context/%s?w=%d" % (_ic, _w))
+    for _p in (999.0, float("inf"), -3.0):
+        _icl.get("/img/context/%s?pad=%s" % (_ic, _p))
+    _renders = [p_ for p_ in Path(acfg.cache_dir).rglob("*.jpg")]
+    _big = [p_ for p_ in _renders if max(_probe_dims(p_)) > 4096]
+    ck("a rendered view cannot be asked for an unbounded size",
+       not _big, [str(p_) for p_ in _big[:3]])
+    ck("and an out-of-range size or pad still renders something",
+       _icl.get("/img/context/%s?w=99999" % _ic).status_code == 200)
 
     # ---- what a reviewer can see, and what only staff can ----
     _vcl, _vtok = _signin("secmember", "gentle-meadow-71")

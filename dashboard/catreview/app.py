@@ -720,6 +720,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         return jsonify(rep)
 
     # ---------------- images ----------------
+    # The largest dimension any view may be asked for. Panoramas are
+    # 11000x5500 and ?full=1 still serves the file itself; this bounds the
+    # RENDERED views, whose every distinct size is a new permanent cache entry.
+    IMG_MAXDIM = 4096
+
     def _serve(path, max_age=86400):
         r = send_file(str(path), mimetype="image/jpeg", conditional=True)
         r.headers["Cache-Control"] = "private, max-age=%d" % max_age
@@ -731,6 +736,13 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             abort(404)
         if not cfg.path_allowed(t["frame_path"]):
             abort(403, "frame_path outside configured image roots")
+        # The crop view serves the pre-cut crop_path file directly when it
+        # exists (imaging.Renderer.crop), and only frame_path was ever checked
+        # against the roots. A queue file naming a crop_path anywhere on disk
+        # got that file served as a JPEG.
+        cp = t.get("crop_path")
+        if cp and not cfg.path_allowed(cp):
+            abort(403, "crop_path outside configured image roots")
         return t
 
     def _query_box(t):
@@ -760,13 +772,28 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         except FileNotFoundError:
             abort(404, "source image not on disk")
 
+    def _pad(default=None):
+        """?pad= is a float that reaches the renderer and the cache key.
+
+        Unbounded it is an unbounded set of distinct renders of the same
+        picture: each one decodes the frame, writes a JPEG into the cache and
+        never expires. A few thousand requests with a different pad each time
+        is a disk-fill and a CPU burn from one signed-in reviewer."""
+        v = request.args.get("pad", type=float)
+        if v is None:
+            return default
+        if v != v or v in (float("inf"), float("-inf")):   # NaN, ±inf
+            return default
+        return max(0.0, min(20.0, v))
+
     @app.route("/img/context/<cand_id>")
     def img_context(cand_id):
         t = _task_or_404(cand_id)
         draw = request.args.get("box", "1") not in ("0", "false", "no")
         try:
-            return _serve(rend.context(t, pad_frac=request.args.get("pad", type=float),
-                                       maxdim=request.args.get("w", 1400, type=int),
+            return _serve(rend.context(t, pad_frac=_pad(),
+                                       maxdim=_int(request.args.get("w"), 1400,
+                                                   lo=16, hi=IMG_MAXDIM),
                                        draw_box=draw))
         except FileNotFoundError:
             abort(404, "source image not on disk")
@@ -780,8 +807,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                 abort(404, "source image not on disk")
             return _serve(t["frame_path"])
         draw = request.args.get("box", "1") not in ("0", "false", "no")
+        w = request.args.get("w", type=int)
         try:
-            return _serve(rend.frame(t, maxdim=request.args.get("w", type=int), draw_box=draw))
+            return _serve(rend.frame(t, draw_box=draw,
+                                     maxdim=None if w is None
+                                     else max(16, min(IMG_MAXDIM, w))))
         except FileNotFoundError:
             abort(404, "source image not on disk")
 
