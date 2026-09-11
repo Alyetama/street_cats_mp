@@ -325,7 +325,13 @@ function submit(label) {
     crop_box: t.crop_box || undefined,
     refill: need, exclude: ids()
   })
-    .then(j => { absorb(j.tasks); setStats(j.stats); if (!cur()) render(); })
+    .then(j => {
+      absorb(j.tasks); setStats(j.stats); if (!cur()) render();
+      // Offered only once the write has actually landed. Offering it on the
+      // keystroke would put an Undo button on a save that may still fail, and
+      // the failure path below re-queues the candidate anyway.
+      offerUndo(t, label);
+    })
     .catch(e => {
       // put it back so the label is never silently lost
       session.failed++; session.n = Math.max(0, session.n - 1);
@@ -373,6 +379,58 @@ function enqueue(label) {
   requestAnimationFrame(step);
 }
 
+/* ── take it back ──────────────────────────────────────────────────────── */
+// Toasts currently offering an undo, by candidate. `z` withdraws the most
+// recent annotation through /api/undo, which may well be one of these -- so it
+// takes that toast down rather than leaving a button pointed at a row that is
+// no longer there.
+const undoToasts = new Map();
+
+function dropUndoToast(candId) {
+  const t = undoToasts.get(candId);
+  if (t) { undoToasts.delete(candId); t.dismiss(); }
+}
+
+// Undo a SPECIFIC annotation, not "the last one".
+//
+// /api/undo withdraws the most recent label this reviewer wrote, which is the
+// right thing for the `z` key and the wrong thing for a stack of toasts: click
+// the oldest of three and it would withdraw the newest. DELETE
+// /api/label/<cand_id> names the row, and the server checks it belongs to the
+// caller before removing it.
+async function withdraw(t, label) {
+  undoToasts.delete(t.cand_id);
+  try {
+    await CR.api('/api/label/' + encodeURIComponent(t.cand_id) +
+                 '?queue=' + encodeURIComponent(QUEUE || ''), { method: 'DELETE' });
+  } catch (e) {
+    // 404 is not a failure worth shouting about: `z` reached the same row
+    // first, and it is already withdrawn.
+    if (e && e.status === 404) { CR.flash('Already undone'); return; }
+    CR.flash('Could not undo ' + t.cand_id + ': ' + e.message, 5000, true);
+    return;
+  }
+  // mirror of what submit() counted, so the strip and the session total agree
+  session.n = Math.max(0, session.n - 1);
+  if (session.byLabel[label]) session.byLabel[label] -= 1;
+  if (t.crop_box) session.adjusted = Math.max(0, session.adjusted - 1);
+  if (lastStats) { lastStats.n_labeled--; lastStats.n_remaining++; }
+  seen.delete(t.cand_id);
+  buf.unshift(t);
+  setStats(); render();
+  CR.flash('Undone: ' + t.cand_id + ' is back at the front of the queue');
+}
+
+function offerUndo(t, label) {
+  const toast = CR.actionToast({
+    text: 'Saved ' + CR.nice(label) + ' · ' + t.cand_id,
+    action: 'Undo',
+    ms: 5000,
+    onAction: () => withdraw(t, label)
+  });
+  undoToasts.set(t.cand_id, toast);
+}
+
 async function undo() {
   try {
     // scoped: `z` here must not reach a frame annotation from earlier in the session
@@ -388,6 +446,7 @@ async function undo() {
     seen.delete(j.cand_id);
     if (lastStats) { lastStats.n_labeled--; lastStats.n_remaining++; }
     buf.unshift(j.task); setStats(j.stats); render();
+    dropUndoToast(j.cand_id);
     CR.flash('Undone: ' + j.cand_id + ' is back at the front of the queue');
   } catch (e) { CR.flash('Nothing to undo'); }
 }

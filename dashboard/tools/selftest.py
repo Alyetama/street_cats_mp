@@ -301,6 +301,30 @@ def run(root=None, keep=False, bind_port=None):
                      if h.lower() not in _css})
     ck("no script paints in a colour the theme no longer has", not _stale, _stale)
 
+    # ---- the undo toast ----
+    # The stacking and the five-second expiry are exercised directly against
+    # common.js elsewhere; these keep the contract it depends on from drifting.
+    _cj = (_js / "crop_review.js").read_text(encoding="utf-8")
+    _cm = (_js / "common.js").read_text(encoding="utf-8")
+    ck("a saved annotation offers an undo, and only once it has saved",
+       "offerUndo(t, label)" in _cj
+       and _cj.index("offerUndo(t, label)") > _cj.index("CR.post('/api/label'"))
+    ck("the toast withdraws the candidate it names, not the latest one",
+       "'/api/label/' + encodeURIComponent(t.cand_id)" in _cj
+       and "method: 'DELETE'" in _cj)
+    ck("and the z key still uses /api/undo for the most recent",
+       "CR.post('/api/undo'" in _cj)
+    ck("undoing by key takes the matching toast down with it",
+       "dropUndoToast(j.cand_id)" in _cj)
+    ck("toasts stack rather than pile up",
+       "CR._stackFlashes()" in _cm and "MAX_ACTION_TOASTS" in _cm)
+    # an assignment, not the word: the code comment beside it says
+    # "textContent: never innerHTML", which a bare substring test trips on
+    _seg = _cm.split("actionToast(opts)")[1].split("_stackFlashes()")[0]
+    ck("the toast's text is set as text, never as markup",
+       "msg.textContent = opts.text" in _cm
+       and not _rehex.search(r"innerHTML\s*=", _seg), _seg[-80:])
+
     ck("but topping up never throws the reviewer onto another candidate",
        "buf.length ? refillOnce() : loadNext()" in
        (_js / "crop_review.js").read_text(encoding="utf-8"))
@@ -1371,6 +1395,24 @@ def run(root=None, keep=False, bind_port=None):
     ck("its author can withdraw their own",
        o2cl.delete("/api/label/" + mine_a,
                    headers={"X-CSRF-Token": o2tok}).status_code == 200)
+    # the toast's endpoint: withdrawing by candidate id puts that exact
+    # candidate back in front of the reviewer who withdrew it
+    _wt = o2cl.get("/api/next?task_type=crop_label&n=1").get_json()["tasks"][0]
+    o2cl.post("/api/label", json={"cand_id": _wt["cand_id"], "label": "cat"},
+              headers={"X-CSRF-Token": o2tok})
+    ck("a labelled candidate is not served again",
+       _wt["cand_id"] not in [t_["cand_id"] for t_ in
+                              o2cl.get("/api/next?task_type=crop_label&n=20"
+                                       ).get_json()["tasks"]])
+    ck("withdrawing it by id succeeds",
+       o2cl.delete("/api/label/" + _wt["cand_id"],
+                   headers={"X-CSRF-Token": o2tok}).status_code == 200)
+    ck("and it is unlabelled again, so it can come back",
+       lstore.get_label(_wt["cand_id"]) is None)
+    ck("withdrawing something already withdrawn is a 404, not an error page",
+       o2cl.delete("/api/label/" + _wt["cand_id"],
+                   headers={"X-CSRF-Token": o2tok}).status_code == 404)
+
     ck("and an administrator can withdraw anybody's",
        gcl.delete("/api/label/" + mine_b,
                   headers={"X-CSRF-Token": tok}).status_code == 200)

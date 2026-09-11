@@ -620,6 +620,12 @@ dl.kv dd{
   box-shadow:var(--lift),var(--shadow-lg);
 }
 .flash.bad{border-left-color:var(--danger)}
+/* A toast that carries an action. The button sits on the same baseline as the
+   sentence rather than under it, so the toast stays one row tall and a stack
+   of them is still a column somebody can read. */
+.flash.act{display:flex;align-items:center;gap:12px}
+.flash.act .act-text{flex:1 1 auto}
+.flash.act .btn{flex:0 0 auto}
 
 /* The page could not reach the API. Unlike a toast, this stays until a load
    succeeds -- an empty dashboard has to say whether it is empty or broken. */

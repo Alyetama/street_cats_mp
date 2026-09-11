@@ -136,6 +136,74 @@ const CR = {
     CR._stackFlashes();
     setTimeout(() => { d.remove(); CR._stackFlashes(); }, ms || 1800);
   },
+  /* A toast that carries one action, for a write that has already happened.
+
+     Undo is the case it exists for: the reviewer is told what was saved and
+     given a few seconds to take it back, without having to remember a key or
+     leave the page.
+
+     It is a .flash, so it stacks through _stackFlashes() with every other
+     toast rather than landing on top of one -- a reviewer labelling at speed
+     gets a column of them, not a pile. Beyond MAX_ACTION_TOASTS the oldest is
+     dismissed early: those are the ones closest to expiring anyway, and a
+     stack tall enough to run off the top of the window is not an offer of
+     anything.
+
+     Returns { dismiss }, so a caller that undoes the same thing by another
+     route can take its toast down instead of leaving a button that would
+     act on a row which is no longer there. */
+  MAX_ACTION_TOASTS: 4,
+
+  actionToast(opts) {
+    opts = opts || {};
+    const live = [...document.querySelectorAll('.flash.act')];
+    for (const old of live.slice(0, Math.max(0, live.length - (CR.MAX_ACTION_TOASTS - 1)))) {
+      if (old._dismiss) old._dismiss();
+    }
+
+    const d = document.createElement('div');
+    d.className = 'flash act';
+    d.setAttribute('role', 'status');
+
+    const msg = document.createElement('span');
+    msg.className = 'act-text';
+    msg.textContent = opts.text || '';           // textContent: never innerHTML
+    d.appendChild(msg);
+
+    const b = document.createElement('button');
+    b.className = 'btn ghost';
+    b.type = 'button';
+    b.textContent = opts.action || 'Undo';
+    d.appendChild(b);
+
+    let done = false;
+    let timer = null;
+    function dismiss() {
+      if (done) return;
+      done = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      d.remove();
+      CR._stackFlashes();
+    }
+    d._dismiss = dismiss;
+
+    b.addEventListener('click', () => {
+      if (done) return;
+      // disabled before the handler runs: the action is a write, and a second
+      // click while the first is in flight is a second withdrawal of a row
+      // that is already gone
+      b.disabled = true;
+      const act = opts.onAction;
+      dismiss();
+      if (act) act();
+    });
+
+    document.body.appendChild(d);
+    CR._stackFlashes();
+    timer = setTimeout(dismiss, opts.ms || 5000);
+    return { dismiss };
+  },
+
   // they used to share one fixed position, so a failure landed underneath the
   // success it was contradicting
   _stackFlashes() {
