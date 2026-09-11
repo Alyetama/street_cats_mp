@@ -614,6 +614,44 @@ class LabelStore:
             "WHERE " + " AND ".join(where), args[:-2]).fetchone()["n"]
         return {"labels": rows, "total": total, "limit": int(limit), "offset": int(offset)}
 
+    def list_skips(self, annotator=None, queue=None, task_type=None,
+                   limit=200, offset=0):
+        """Candidates this reviewer deferred, newest first.
+
+        A deferral is not an annotation: there is no row in `labels` at all, so
+        this cannot be a filter on list_labels. It joins `skips` to `tasks` and
+        returns the candidate's context plus when it was set aside, and it
+        withholds anything that has since been labelled -- by this reviewer or
+        anyone -- because a deferral that was later decided is not still
+        waiting for a decision.
+        """
+        # None means every reviewer's, which only staff can ask for; an empty
+        # string is the annotator box left blank and matches nothing, exactly
+        # as it does in list_labels.
+        where, args = ["l.cand_id IS NULL"], []
+        if annotator is not None:
+            where.append("s.annotator = ?"); args.append(annotator)
+        if queue and queue != "all":
+            where.append("t.queue_name = ?"); args.append(queue)
+        if task_type and task_type != "all":
+            where.append("t.task_type = ?"); args.append(task_type)
+        sql = ("SELECT s.cand_id, s.skipped_at, s.annotator, "
+               "t.queue_name, t.task_type, t.image_id, t.det_idx, t.seq, "
+               "t.priority, t.box_px, t.camera_type, t.is_pano, t.iso3, t.cell, "
+               "t.ts, t.siglip_cat, t.siglip_top1, t.siglip_top1_p, "
+               "t.llm_verdict, t.llm_conf, t.source_pool, t.stratum "
+               "FROM skips s JOIN tasks t ON t.cand_id = s.cand_id "
+               "LEFT JOIN labels l ON l.cand_id = s.cand_id "
+               "WHERE " + " AND ".join(where) +
+               " ORDER BY s.skipped_at DESC, s.cand_id DESC LIMIT ? OFFSET ?")
+        rows = [dict(r) for r in self.conn().execute(sql, args + [int(limit), int(offset)])]
+        total = self.conn().execute(
+            "SELECT COUNT(*) n FROM skips s JOIN tasks t ON t.cand_id = s.cand_id "
+            "LEFT JOIN labels l ON l.cand_id = s.cand_id "
+            "WHERE " + " AND ".join(where), args).fetchone()["n"]
+        return {"skips": rows, "total": total, "limit": int(limit),
+                "offset": int(offset)}
+
     def label_agreement(self, annotator=None, queue=None):
         """Human label vs the advisory automated verdict, as a contingency table.
 

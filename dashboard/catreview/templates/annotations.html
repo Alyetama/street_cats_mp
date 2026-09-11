@@ -8,7 +8,16 @@
 <div class="review">
   <section class="stage" style="gap:14px">
     <div class="filters">
-      <label class="field micro">label
+      {# A deferral is not an annotation -- there is no label row at all, no
+         verdict, no decision time and nothing to withdraw -- so it is a
+         different view rather than another value in the label filter. #}
+      <label class="field micro">show
+        <select id="f-show">
+          <option value="labels">annotations</option>
+          <option value="skips">skipped, still undecided</option>
+        </select>
+      </label>
+      <label class="field micro" id="w-label">label
         <select id="f-label">
           <option value="all">all</option>
           {% for v in vocab %}<option value="{{ v }}">{{ v }}</option>{% endfor %}
@@ -27,7 +36,7 @@
           <option value="frame_boxes">frame_boxes</option>
         </select>
       </label>
-      <label class="field micro">order
+      <label class="field micro" id="w-order">order
         <select id="f-order">
           <option value="recent">newest first</option>
           <option value="oldest">oldest first</option>

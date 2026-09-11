@@ -793,6 +793,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     @app.route("/api/unskip", methods=["POST"])
     def api_unskip():
         b = request.get_json(silent=True) or {}
+        # metered like every other write: with no cand_id this deletes every
+        # deferral the reviewer holds, which is the bulk path of the two
+        slow = _too_fast()
+        if slow:
+            return slow
         a = who()
         store.unskip(a, b.get("cand_id"))
         return jsonify(ok=True, n_skipped=store.n_skipped(a))
@@ -831,6 +836,32 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                          "frame_full": "/img/frame/%s?full=1" % r["cand_id"]}
         res["agreement"] = store.label_agreement(a)
         res["stats"] = store.stats(request.args.get("queue"))
+        return jsonify(res)
+
+    @app.route("/api/skips")
+    def api_skips():
+        """Candidates this reviewer set aside and has not come back to.
+
+        Scoped like /api/labels: your own deferrals, unless you are staff and
+        ask for everyone's. A deferral names a candidate somebody found hard,
+        which is the same kind of disclosure as the label they did not write.
+        """
+        a = request.args.get("annotator")
+        if a is None or (app.config["REQUIRE_LOGIN"] and a != "all"):
+            a = who()
+        if a == "all" and not staff():
+            a = who()
+        res = store.list_skips(
+            annotator=None if a == "all" else a,
+            queue=request.args.get("queue"),
+            task_type=request.args.get("task_type"),
+            limit=_int(request.args.get("limit"), 60, lo=1, hi=500),
+            offset=_int(request.args.get("offset"), 0, lo=0))
+        for r in res["skips"]:
+            r["urls"] = {"crop": "/img/crop/%s" % r["cand_id"],
+                         "context": "/img/context/%s" % r["cand_id"],
+                         "frame": "/img/frame/%s" % r["cand_id"],
+                         "frame_full": "/img/frame/%s?full=1" % r["cand_id"]}
         return jsonify(res)
 
     def _may_overwrite(cand_id, actor):

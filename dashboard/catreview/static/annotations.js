@@ -123,7 +123,117 @@ function card(r) {
   return d;
 }
 
+/* ── deferrals ─────────────────────────────────────────────────────────── */
+// A deferral carries no verdict, no decision time and no boxes, so it gets its
+// own card rather than a label card with most of it blank. The one action that
+// makes sense is the opposite of the one on a label: put it back in the queue.
+function skipCard(r) {
+  const d = document.createElement('div');
+  d.className = 'acard';
+
+  const a = document.createElement('a');
+  a.className = 'thumb';
+  a.href = r.urls.frame_full; a.target = '_blank'; a.rel = 'noopener';
+  a.title = 'Open the full-resolution frame';
+  const img = document.createElement('img');
+  img.loading = 'lazy';
+  img.src = r.task_type === 'frame_boxes' ? r.urls.frame : r.urls.crop;
+  img.alt = 'deferred — ' + r.cand_id;
+  a.appendChild(img); d.appendChild(a);
+
+  const row = document.createElement('div');
+  row.className = 'row';
+  const pill = document.createElement('span');
+  pill.className = 'pill';
+  pill.textContent = 'deferred';
+  row.appendChild(pill);
+  if (r.llm_verdict) {
+    const w = document.createElement('span');
+    w.className = 'tag quiet';
+    w.textContent = 'automated: ' + r.llm_verdict;
+    row.appendChild(w);
+  }
+  d.appendChild(row);
+
+  const dl = document.createElement('dl');
+  CR.kv(dl, [
+    ['cand_id', r.cand_id],
+    ['deferred', when(new Date(r.skipped_at * 1000).toISOString())],
+    ['queue', r.queue_name], ['task', r.task_type],
+    ['camera', r.camera_type], ['box px', CR.fmt(r.box_px, 0)],
+    ['iso3', r.iso3],
+    ['auto siglip', CR.fmt(r.siglip_cat)]
+  ]);
+  d.appendChild(dl);
+
+  const bar = document.createElement('div');
+  bar.className = 'actions';
+  const back = document.createElement('button');
+  back.className = 'btn';
+  back.textContent = 'return to the queue';
+  back.title = 'Clear the deferral so this candidate is served again';
+  back.onclick = async () => {
+    back.disabled = true;
+    try {
+      await CR.post('/api/unskip', { cand_id: r.cand_id, annotator: CR.annotator() });
+      CR.flash(r.cand_id + ' is back in the queue');
+      reload();
+    } catch (e) {
+      CR.flash('Could not return it: ' + e.message, 4000, true);
+      back.disabled = false;
+    }
+  };
+  bar.appendChild(back);
+  d.appendChild(bar);
+  return d;
+}
+
+function showing() {
+  const s = el('f-show');
+  return s ? s.value : 'labels';
+}
+
+// The label-only controls are meaningless against a deferral, so they go away
+// rather than sitting there doing nothing.
+function syncMode() {
+  const skips = showing() === 'skips';
+  // The label filter and the sort order have nothing to act on in a list of
+  // deferrals, so they go away rather than sitting there doing nothing.
+  ['w-label', 'w-order'].forEach(id => { const w = el(id); if (w) w.hidden = skips; });
+  // The whole rail is about labels -- class mix, human-vs-automated agreement,
+  // queue progress. None of it is computed in this mode, so leaving it up
+  // would show the previous view's numbers beside a list they do not describe.
+  const rail = document.querySelector('.rail');
+  if (rail) rail.hidden = skips;
+  const grid = document.querySelector('.review');
+  if (grid) grid.style.gridTemplateColumns = skips ? 'minmax(0,1fr)' : '';
+}
+
+async function loadSkips() {
+  const p = new URLSearchParams({
+    queue: el('f-queue').value, task_type: el('f-type').value,
+    limit: String(PAGE), offset: String(offset)
+  });
+  p.set('annotator', el('f-mine').checked ? CR.annotator() : 'all');
+  const j = await CR.api('/api/skips?' + p.toString());
+  total = j.total;
+  const g = el('an-grid'); g.innerHTML = '';
+  if (!j.skips.length) {
+    g.innerHTML = '<div class="empty" style="grid-column:1/-1"><b>Nothing deferred</b>' +
+      'Candidates you skip with <kbd>s</kbd> in crop review wait here until you ' +
+      'come back to them. Anything you have since labelled has left this list.</div>';
+  }
+  j.skips.forEach(r => g.appendChild(skipCard(r)));
+  el('an-count').textContent = CH.fmt(total) + (total === 1 ? ' deferred' : ' deferred');
+  el('an-page').textContent = total
+    ? (offset + 1) + '–' + Math.min(offset + PAGE, total) + ' of ' + CH.fmt(total) : '';
+  el('an-prev').disabled = offset === 0;
+  el('an-next').disabled = offset + PAGE >= total;
+}
+
 async function load() {
+  syncMode();
+  if (showing() === 'skips') return loadSkips();
   const j = await CR.api('/api/labels?' + filters().toString());
   total = j.total;
   const g = el('an-grid'); g.innerHTML = '';
@@ -189,8 +299,8 @@ document.addEventListener('DOMContentLoaded', () => {
   if (!CR.requires(['f-label', 'f-queue', 'f-type', 'f-order', 'f-mine', 'an-grid',
                     'an-count', 'an-page', 'an-prev', 'an-next', 'an-mix',
                     'an-agree', 'an-conf', 'an-stats'])) return;
-  ['f-label', 'f-queue', 'f-type', 'f-order', 'f-mine'].forEach(id =>
-    el(id).addEventListener('change', () => { offset = 0; reload(); }));
+  ['f-show', 'f-label', 'f-queue', 'f-type', 'f-order', 'f-mine'].forEach(id =>
+    el(id) && el(id).addEventListener('change', () => { offset = 0; reload(); }));
   // this whole page is scoped to "me", so a change of identity re-runs it
   document.addEventListener('catdash:annotator', () => { offset = 0; reload(); });
   el('an-prev').onclick = () => { offset = Math.max(0, offset - PAGE); reload(); };

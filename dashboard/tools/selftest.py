@@ -1436,6 +1436,44 @@ def run(root=None, keep=False, bind_port=None):
     ck("staff still can",
        gcl.post("/api/reload", json={}, headers={"X-CSRF-Token": tok}).status_code == 200)
 
+    # ---- deferrals are listable, and are not annotations ----
+    _scl, _stok = _signin("secother", "amber-lantern-88")
+    _sk = [t_["cand_id"] for t_ in
+           _scl.get("/api/next?task_type=crop_label&n=3").get_json()["tasks"]]
+    _scl.post("/api/skip", json={"cand_ids": _sk}, headers={"X-CSRF-Token": _stok})
+    _got = _scl.get("/api/skips").get_json()
+    ck("a reviewer can list what they deferred",
+       _got["total"] >= len(_sk)
+       and set(_sk) <= {r_["cand_id"] for r_ in _got["skips"]}, _got["total"])
+    ck("and each carries the candidate's context, not a label",
+       _got["skips"] and "skipped_at" in _got["skips"][0]
+       and "label" not in _got["skips"][0]
+       and "queue_name" in _got["skips"][0], sorted(_got["skips"][0]))
+    ck("a deferral is not listed as an annotation",
+       not ({r_["cand_id"] for r_ in
+             _scl.get("/api/labels?limit=200").get_json()["labels"]} & set(_sk)))
+
+    # labelling one takes it off the deferred list: it is no longer undecided
+    _scl.post("/api/label", json={"cand_id": _sk[0], "label": "cat"},
+              headers={"X-CSRF-Token": _stok})
+    ck("deciding a deferred candidate drops it from the list",
+       _sk[0] not in {r_["cand_id"] for r_ in
+                      _scl.get("/api/skips").get_json()["skips"]})
+
+    # and it is scoped like every other view of somebody's work
+    _ocl, _otok = _signin("secmember", "gentle-meadow-71")
+    ck("a reviewer does not see somebody else's deferrals",
+       not (set(_sk) & {r_["cand_id"] for r_ in
+                        _ocl.get("/api/skips?annotator=all").get_json()["skips"]}))
+    ck("staff can see everyone's",
+       set(_sk[1:]) <= {r_["cand_id"] for r_ in
+                        gcl.get("/api/skips?annotator=all").get_json()["skips"]})
+    ck("returning one to the queue clears only the caller's deferral",
+       _scl.post("/api/unskip", json={"cand_id": _sk[1]},
+                 headers={"X-CSRF-Token": _stok}).status_code == 200
+       and _sk[1] not in {r_["cand_id"] for r_ in
+                          _scl.get("/api/skips").get_json()["skips"]})
+
     # ---- a lease and an undo belong to whoever holds them ----
     _lcl, _ltok = _signin("secother", "amber-lantern-88")
     _held = _lcl.get("/api/next?task_type=crop_label&n=4&lease_all=1"
