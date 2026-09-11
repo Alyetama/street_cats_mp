@@ -82,8 +82,10 @@ is_pano, width, height`). `cand_id`, `task_type`, `image_id`, `det_idx`,
 ## Accounts
 
 Reviewing requires signing in. Every page and every API call is behind the gate;
-only `/login`, `/healthz`, `/static/*` and a valid invitation link are reachable
-without a session.
+only `/login`, `/healthz`, `/static/*`, `/favicon.ico` and a valid invitation
+link are reachable without a session. `/healthz` answers `{"ok": true}` and
+nothing else to an anonymous caller — it used to return the absolute path of
+the annotation database.
 
 This exists for provenance, not secrecy. Every label carries an `annotator`
 column that is the study's record of who judged what, and while the browser
@@ -168,6 +170,16 @@ A signed cookie, not a server-side table: `s1.<base64url(json)>.<base64url(hmac)
   HTTPS. State-changing requests additionally carry a CSRF token derived from
   the session's own nonce — the second lock, and the one that survives a browser
   that gets `SameSite` wrong.
+* `X-Forwarded-Proto` is read **only** when `CATDASH_TRUSTED_PROXY=1` says a
+  proxy you control is in front. Believing it unconditionally lets a plaintext
+  client decide whether its own cookie is marked `Secure`. `CATDASH_FORCE_HTTPS=1`
+  marks it `Secure` regardless, sends HSTS, and redirects plaintext.
+* `/login` and `/invite/<token>` are posted by people who do not have a session
+  yet, so neither can carry the session-derived CSRF token. They carry a **gate
+  token** instead: a random nonce in a short-lived `HttpOnly` cookie, its HMAC in
+  a hidden field. A page on another site can make the browser post the form, but
+  it can neither read the cookie nor compute the MAC. An `Origin` that is present
+  and wrong — including `Origin: null` — is refused on top of that.
 
 The signing key is `data/auth/session.key`, 32 random bytes at 0600, generated on
 first use rather than shipped. `CATDASH_SECRET` overrides it;
@@ -181,8 +193,82 @@ because this box's umask is 002 and sqlite recreates those files on each write.
 
 Passwords are scrypt at 32 MiB with a per-row salt. A failed sign-in costs a full
 derivation whether or not the username exists, so "does this account exist" is
-not a stopwatch question, and repeated failures from one source back off to a
-lock.
+not a stopwatch question, and repeated failures back off to a lock — counted
+against the **address and the account as separate rows**. An address-only
+counter is both too strict and too loose behind a reverse proxy, where
+`remote_addr` is the proxy for every visitor: one stranger's six wrong passwords
+locks out the class, and a spray across many accounts is attributed to none of
+them.
+
+### The password policy
+
+Length first, character classes never — a rule demanding a capital and a digit
+produces `Password1!` and a sticky note.
+
+* **12 characters minimum**, 1024 maximum.
+* The candidate is **reduced before any list is consulted**: trailing digits and
+  punctuation come off, two leet tables are applied (`1` is both `l` and `i`, so
+  `Adm1n1strator!` reduces to a dictionary word), and a word typed twice reduces
+  to the word. `P@ssw0rd2026` is refused by way of `password`.
+* Refused: a curated breach-list head; `/usr/share/dict/cracklib-small` where it
+  exists; anything in `$CATDASH_PASSWORD_WORDLIST`, which is where a downloaded
+  breach corpus goes; keyboard walks; character runs; all-digit passwords; fewer
+  than six distinct characters; the username (compared with punctuation stripped
+  from both, so `MonicaLasky2026` is caught for `monica.lasky`); and this site's
+  own name.
+
+Enforced in `accounts.check_password`, which is on **all three** paths that set a
+password — `create_user`, `set_password` (the account page and `passwd`) and
+`redeem_invite`. Posting straight at the endpoint meets the same rules the form
+does. `static/pwmeter.js` mirrors them for live feedback and decides nothing; the
+password is read from the field and never sent anywhere, because a "check this
+password" endpoint puts every half-typed password into a request log.
+
+There is **no self-service password reset**. An administrator resets one with
+`run_dashboard.py passwd <name>`, which also signs that account out everywhere.
+`run_dashboard.py audit-passwords` reports which accounts use a password the
+policy now refuses, and whether any hash is behind current parameters.
+
+`seed-admin --hash` bypasses the policy by design: it imports an existing hash,
+and there is no password to check. Whatever that hash protects is whatever the
+other dashboard's policy allowed.
+
+### Serving it in public
+
+`app.run()` in `run_dashboard.py` is Werkzeug's **development** server: one
+process, no request or slow-client limits, and its own documentation says not to
+serve with it. Binding a non-loopback address is refused for that reason
+(`CATDASH_DEV_SERVER_PUBLIC=1` overrides it).
+
+    waitress-serve --listen 127.0.0.1:8611 --call catreview.app:create_app
+
+behind nginx or Caddy terminating TLS, with:
+
+    CATDASH_FORCE_HTTPS=1     Secure cookies, HSTS, http redirected with 308
+    CATDASH_TRUSTED_PROXY=1   believe X-Forwarded-Proto/For from that proxy
+
+Every response carries `Content-Security-Policy` (`script-src 'self'`, no
+`unsafe-inline` — which is why the four `onclick=""` handlers live in
+`static/behaviors.js`), `X-Content-Type-Options`, `X-Frame-Options: DENY`,
+`Referrer-Policy`, `Permissions-Policy` and the two `Cross-Origin-*` headers.
+Nothing is loaded from a CDN, and there is no webfont; the policy has nothing to
+allowlist.
+
+`requirements.txt` pins what the app imports. `pip list --outdated -r` against it
+is how you learn one of them has had a security release.
+
+### Backups
+
+    run_dashboard.py backup [--out DIR]
+
+sqlite3's backup API, not `cp`: copying a WAL-mode file while the server writes
+gives you a file whose `-wal` you did not take. Each copy is opened afterwards
+and asked for `PRAGMA integrity_check` and a row count, and the command exits
+non-zero if either is wrong — a copy nobody has read back is a belief, not a
+backup. The directory is 0700, `accounts.sqlite` inside it 0600.
+
+It writes to the same disk as the original, which protects against a mistake and
+not against the machine. Schedule it and get a copy off this host.
 
 ### What a role may not do
 
@@ -197,10 +283,28 @@ by leaving the control off the page.
   count that guards it is taken inside the same `BEGIN IMMEDIATE` transaction as
   the write. Read it first and write after and two simultaneous demotions each
   see a second admin that the other is removing.
-* **An annotation belongs to whoever made it.** Withdrawal was reachable by
-  candidate id alone, so any signed-in reviewer could delete any other's
-  judgement by naming it. Both the single withdrawal and the batch sweep now
-  refuse unless the caller is its author or an administrator.
+* **An annotation belongs to whoever made it** — to write as well as to
+  withdraw. Withdrawal was reachable by candidate id alone; so, for longer, was
+  the *write*, because `put_label` is an `ON CONFLICT DO UPDATE` whose SET list
+  includes `annotator`. Overwrite first and the row was yours to delete, which
+  walked straight past the withdrawal guard. Both now refuse unless the caller
+  is its author or an administrator.
+* **A reviewer is not told who else judged a candidate.** `/api/labels?annotator=all`,
+  the `existing_label` on `/api/task/<id>`, the per-annotator throughput in
+  `/api/analytics`, and the wording of every ownership refusal are staff views:
+  showing one reviewer another's verdict is a roster disclosure and a way to
+  contaminate the agreement the paper reports.
+* **Operations are staff-only.** `/api/export` writes the whole corpus to disk;
+  `/api/reload` prunes task rows and takes labels out of every view that joins
+  them; `/api/config` and `/api/image_roots` are the server's filesystem layout.
+  All four were reachable by any member.
+* **A lease and an undo belong to the reviewer holding them.** `skip()` dropped
+  whoever's lease was on a candidate, which puts two reviewers on one picture;
+  `undo_last` deleted whatever row now sits there, including an administrator's
+  adjudication.
+* **One account cannot write without limit.** A token bucket per account, 600
+  rows a minute sustained (`CATDASH_WRITE_PER_MIN`), far above a reviewer
+  sweeping 48 crops at a keystroke and far below what a script wants.
 * **The reviewer's identity comes from the session, never the request body.**
   Every write took `annotator` from the JSON it was handed, so a member could
   file work under somebody else's name — including a name reserved for the
