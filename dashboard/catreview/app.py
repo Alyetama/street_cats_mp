@@ -355,6 +355,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         if not isinstance(b, dict):
             return jsonify(ok=False, error="a JSON object is required"), 400
         task = store.get_task(b.get("cand_id", ""))
+        clash = _may_overwrite(b.get("cand_id", ""), who())
+        if clash:
+            return jsonify(ok=False, error=clash), 403
         try:
             label = b.get("label")
             if task and task["task_type"] == "frame_boxes":
@@ -422,6 +425,10 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         saved, failed = [], []
         for it in items:
             try:
+                clash = _may_overwrite(it.get("cand_id", ""), a)
+                if clash:
+                    failed.append({"cand_id": it.get("cand_id"), "error": clash})
+                    continue
                 rec = store.put_label(
                     cand_id=it["cand_id"], label=it.get("label") or b.get("label"),
                     annotator=a, view_used=b.get("view_used") or "grid",
@@ -542,6 +549,33 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         res["agreement"] = store.label_agreement(a)
         res["stats"] = store.stats(request.args.get("queue"))
         return jsonify(res)
+
+    def _may_overwrite(cand_id, actor):
+        """Whether `actor` may write over the label already on this candidate.
+
+        put_label is an ON CONFLICT(cand_id) DO UPDATE: it replaced the label,
+        the boxes AND the annotator, whoever had written them. Withdrawal was
+        already guarded, so a reviewer could not delete somebody else's
+        judgement -- but they could overwrite it, which destroys the same
+        judgement and leaves their own name on the row.
+
+        Normal review never reaches this: next_tasks only serves candidates
+        with no label, and the lease stops two reviewers being handed the same
+        one. It is reachable from the annotations page with "only mine"
+        unticked, and by anyone posting cand_ids at the endpoint.
+
+        Correcting your own stands. An administrator may still adjudicate.
+        """
+        prev = store.get_label(cand_id)
+        if prev is None:
+            return None
+        if not app.config["REQUIRE_LOGIN"] or authmod.is_admin():
+            return None
+        if prev.get("annotator") == actor:
+            return None
+        return ("%s is already annotated by %s; ask an administrator to "
+                "adjudicate rather than writing over it"
+                % (cand_id, prev.get("annotator")))
 
     def _may_withdraw(cand_id):
         """A label belongs to whoever made it.

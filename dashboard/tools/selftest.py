@@ -984,6 +984,44 @@ def run(root=None, keep=False, bind_port=None):
                   headers={"X-CSRF-Token": o2tok})
     mine_a, mine_b = ots[0]["cand_id"], ots[1]["cand_id"]
     m1cl, m1tok = _signin("secmember", "gentle-meadow-71")
+    # Withdrawal was guarded; the WRITE was not. put_label is an
+    # ON CONFLICT DO UPDATE that replaced the label and the annotator, so a
+    # reviewer could take a judgement away by writing over it, and end up
+    # recorded as its author -- which also walked straight past the guard
+    # below, since the row was then theirs to delete.
+    ck("a reviewer cannot write over somebody else's annotation",
+       m1cl.post("/api/label", json={"cand_id": mine_a, "label": "dog"},
+                 headers={"X-CSRF-Token": m1tok}).status_code == 403
+       and lstore.get_label(mine_a)["label"] == "cat"
+       and lstore.get_label(mine_a)["annotator"] == "secother",
+       lstore.get_label(mine_a))
+    _swept = m1cl.post("/api/label_batch",
+                       json={"items": [{"cand_id": mine_a, "label": "dog"},
+                                       {"cand_id": mine_b, "label": "dog"}]},
+                       headers={"X-CSRF-Token": m1tok}).get_json()
+    ck("nor sweep a batch over them",
+       len(_swept.get("failed") or []) == 2 and not (_swept.get("saved") or [])
+       and lstore.get_label(mine_b)["annotator"] == "secother",
+       _swept.get("failed"))
+    ck("correcting your own annotation still works",
+       o2cl.post("/api/label", json={"cand_id": mine_a, "label": "unsure"},
+                 headers={"X-CSRF-Token": o2tok}).status_code == 200
+       and lstore.get_label(mine_a)["label"] == "unsure")
+    # on a third candidate, so the withdrawal checks below still run against a
+    # row secother owns
+    _third = ots[2]["cand_id"]
+    o2cl.post("/api/label", json={"cand_id": _third, "label": "cat"},
+              headers={"X-CSRF-Token": o2tok})
+    ck("and an administrator may still adjudicate",
+       gcl.post("/api/label", json={"cand_id": _third, "label": "dog"},
+                headers={"X-CSRF-Token": tok}).status_code == 200
+       and lstore.get_label(_third)["annotator"] == "boss")
+    # put mine_a back the way the withdrawal checks expect to find it
+    o2cl.post("/api/label", json={"cand_id": mine_a, "label": "cat"},
+              headers={"X-CSRF-Token": o2tok})
+    lstore.conn().execute("UPDATE labels SET annotator='secother' WHERE cand_id=?",
+                          (mine_a,))
+
     ck("a reviewer cannot withdraw somebody else's annotation",
        m1cl.delete("/api/label/" + mine_a,
                    headers={"X-CSRF-Token": m1tok}).status_code == 403
