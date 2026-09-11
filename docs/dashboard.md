@@ -235,17 +235,53 @@ other dashboard's policy allowed.
 
 ### Serving it in public
 
+It is served at **https://<public-host>**, through a Cloudflare tunnel:
+
+    <public-host>                     TLS terminates at Cloudflare's edge
+      -> cloudflared                    street-cats-dashboard_tunnel.service
+           ~/.cloudflared/street-cats-dashboard_config.yml
+      -> http://127.0.0.1:8611          street-cats-dashboard.service
+
+Two units, and both have to be enabled for the site to survive a reboot:
+
+| unit | what it is |
+|---|---|
+| `street-cats-dashboard.service` | the app. Source of truth: `deploy/street-cats-dashboard.service` in this repo |
+| `street-cats-dashboard_tunnel.service` | cloudflared |
+
+The app binds **127.0.0.1 only**. The tunnel is the way in; binding the
+Tailscale address as well would leave it directly reachable by every device on
+the tailnet, around whatever Access policy fronts the tunnel.
+
 `app.run()` in `run_dashboard.py` is Werkzeug's **development** server: one
 process, no request or slow-client limits, and its own documentation says not to
 serve with it. Binding a non-loopback address is refused for that reason
-(`CATDASH_DEV_SERVER_PUBLIC=1` overrides it).
+(`CATDASH_DEV_SERVER_PUBLIC=1` overrides it). Loopback behind cloudflared is
+within what it can do; the upgrade when it stops being is
 
     waitress-serve --listen 127.0.0.1:8611 --call catreview.app:create_app
 
-behind nginx or Caddy terminating TLS, with:
+The unit sets both flags:
 
     CATDASH_FORCE_HTTPS=1     Secure cookies, HSTS, http redirected with 308
     CATDASH_TRUSTED_PROXY=1   believe X-Forwarded-Proto/For from that proxy
+
+`CATDASH_FORCE_HTTPS` is only safe because cloudflared does forward
+`X-Forwarded-Proto: https` — verified on the live host, where `/login` sets its
+gate cookie with `Secure`, which it can only do by reading that header. Without
+that, the 308 would bounce every tunnelled request back through the tunnel in a
+loop. Check it again after any change to the tunnel:
+
+    curl -sI https://<public-host>/login | grep -i -E '^HTTP|set-cookie'
+
+Cloudflare already 301s `http://` to `https://` at the edge. The app-level
+redirect is the second lock — it covers anything reaching the origin without
+going through the edge — and HSTS is what stops the first plaintext request
+being made at all.
+
+With `CATDASH_FORCE_HTTPS` set, `curl http://127.0.0.1:8611/healthz` from the
+box gets a 308. That is the rule working. Add `-H 'X-Forwarded-Proto: https'`
+to talk to the origin directly.
 
 Every response carries `Content-Security-Policy` (`script-src 'self'`, no
 `unsafe-inline` — which is why the four `onclick=""` handlers live in

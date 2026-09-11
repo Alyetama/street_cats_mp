@@ -23,22 +23,25 @@ Environment=PYTHONUNBUFFERED=1
 # wrong passwords would lock out the whole class.
 Environment=CATDASH_TRUSTED_PROXY=1
 
-# NOT ENABLED YET -- read this before uncommenting.
+# Marks the cookie Secure unconditionally, sends HSTS for two years, and
+# 308-redirects anything that did not arrive over TLS.
 #
-# CATDASH_FORCE_HTTPS=1 marks the cookie Secure unconditionally, sends HSTS for
-# two years, and 308-redirects any request that did not arrive over TLS. That
-# last part is the catch: if cloudflared does NOT forward
-# X-Forwarded-Proto: https, every request through the tunnel is redirected to
-# https, the browser comes back through the tunnel, and it loops forever.
+# The redirect is the part that had to be checked before turning this on: if
+# cloudflared did not forward X-Forwarded-Proto: https, every request through
+# the tunnel would be redirected to https, the browser would come back through
+# the tunnel, and it would loop. Verified against the live host on
+# 2026-09-11 -- https://<public-host>/login returns 200 and sets the gate
+# cookie with Secure, which it can only do by reading that header -- so
+# over_https_wire() is true for tunnelled requests and the redirect never fires.
 #
-# Confirm first, with the tunnel up and this line still commented:
+# Cloudflare already 301s http to https at its edge. This is the second lock:
+# it covers anything that reaches the origin without going through the edge,
+# and HSTS is what stops the first plaintext request being made at all.
 #
-#     curl -sI https://<your-hostname>/healthz | grep -i -E 'strict-transport|^HTTP'
-#
-# A 200 means the header arrives and the redirect will never fire -- uncomment
-# this, `systemctl daemon-reload && systemctl restart street-cats-dashboard`,
-# and check the same curl now shows Strict-Transport-Security.
-#Environment=CATDASH_FORCE_HTTPS=1
+# Note for local debugging: with this set, curl http://127.0.0.1:8611/healthz
+# from this box gets a 308 to https://127.0.0.1:8611/. That is the rule working,
+# not a fault. Send -H 'X-Forwarded-Proto: https' to check the origin directly.
+Environment=CATDASH_FORCE_HTTPS=1
 
 # Loopback only. The tunnel is the way in; anything bound to the Tailscale
 # address is also reachable directly by every device on the tailnet, which
