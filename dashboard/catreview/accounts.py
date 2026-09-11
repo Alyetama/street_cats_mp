@@ -47,9 +47,14 @@ RANK = {"owner": 2, "admin": 1, "member": 0}
 
 # The surfaces a delegated target can be set against. They are the review
 # pages, because "do 500" only means something if it says 500 of what.
-SURFACES = ("any", "crop", "grid", "frames")
+#
+# `grid` and `frames` are no longer offered -- those pages were removed. The
+# CHECK constraint in the schema still accepts them and SURFACE_LABEL still
+# names them, deliberately: an assignment written before the removal has to
+# keep rendering rather than raising a KeyError on the members page.
+SURFACES = ("any", "crop")
 SURFACE_LABEL = {"any": "any review", "crop": "crop review",
-                 "grid": "grid triage", "frames": "frame boxes"}
+                 "grid": "grid triage (removed)", "frames": "frame boxes (removed)"}
 TARGET_MAX = 1_000_000
 
 # scrypt at 32 MiB. maxmem MUST be passed: OpenSSL defaults it to 32MB, which
@@ -472,7 +477,12 @@ def password_problem(password, username=None):
     bare_pw = _bare(pw)
     if username:
         norm = _bare(normalise_username(username))
-        if norm and len(norm) >= 3 and norm in bare_pw:
+        # 4, not 3: a three-letter username is a substring of half the
+        # dictionary -- "ann" is inside "marmalade" -- and rejecting every
+        # passphrase that happens to contain it teaches people to pick worse
+        # ones. The attack this stops is `monica.lasky` -> `MonicaLasky2026`,
+        # which needs a name long enough to carry the password on its own.
+        if norm and len(norm) >= 4 and norm in bare_pw:
             return "Do not put your username in your password."
     for name in ("catreview", "catdash", "streetcats", "dashboard", "annotate"):
         if name in bare_pw:

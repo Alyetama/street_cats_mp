@@ -95,7 +95,7 @@ def run(root=None, keep=False, bind_port=None):
     ck("/healthz", r.status_code == 200 and r.get_json()["ok"])
     ck("port differs from dogs dashboard",
        cfg.port != DOGS_DASHBOARD_PORT, "cat=%d dogs=%d" % (cfg.port, DOGS_DASHBOARD_PORT))
-    for page in ("/", "/review", "/grid", "/frames", "/annotations"):
+    for page in ("/", "/review", "/annotations"):
         ck("page %s renders" % page, cl.get(page).status_code == 200)
 
     # ---- serving order + no pre-filled human label ----
@@ -270,10 +270,8 @@ def run(root=None, keep=False, bind_port=None):
        and "idempotent && attempt < CR.RETRIES.length" in common_js)
     ck("every data page loads through the watchdog",
        all("CR.watchdog(" in (_js / f_).read_text(encoding="utf-8")
-           for f_ in ("index.js", "grid.js", "annotations.js",
-                      "crop_review.js", "frame_boxes.js")),
-       [f_ for f_ in ("index.js", "grid.js", "annotations.js", "crop_review.js",
-                      "frame_boxes.js")
+           for f_ in ("index.js", "annotations.js", "crop_review.js")),
+       [f_ for f_ in ("index.js", "annotations.js", "crop_review.js")
         if "CR.watchdog(" not in (_js / f_).read_text(encoding="utf-8")])
     ck("a failed load leaves a banner up instead of a fading toast",
        "cr-banner" in common_js and "visibilitychange" in common_js
@@ -290,7 +288,7 @@ def run(root=None, keep=False, bind_port=None):
     ck("a failed top-up raises the banner rather than a fading toast",
        all("if (failed && feed) feed();" in (_js / f_).read_text(encoding="utf-8")
            and "Refill failed" not in (_js / f_).read_text(encoding="utf-8")
-           for f_ in ("crop_review.js", "grid.js")))
+           for f_ in ("crop_review.js",)))
     # SVG attributes and canvas strokes cannot take a var(), so scripts carry
     # literal colours -- and those go stale silently the moment the theme is
     # re-stepped. Every one of them must still be a colour the stylesheet owns.
@@ -305,9 +303,27 @@ def run(root=None, keep=False, bind_port=None):
 
     ck("but topping up never throws the reviewer onto another candidate",
        "buf.length ? refillOnce() : loadNext()" in
-       (_js / "crop_review.js").read_text(encoding="utf-8")
-       and "tiles.length ? refillOnce() : load()" in
-       (_js / "grid.js").read_text(encoding="utf-8"))
+       (_js / "crop_review.js").read_text(encoding="utf-8"))
+
+    # ---- the two removed surfaces stay removed ----
+    # Only the PAGES went. The batch endpoint below is still the durable
+    # per-row write path and still covered, because removing a tab is not a
+    # reason to stop testing the API it used.
+    ck("the grid triage and frame boxes pages are gone",
+       all(cl.get(p_).status_code == 404 for p_ in ("/grid", "/frames")),
+       [(p_, cl.get(p_).status_code) for p_ in ("/grid", "/frames")])
+    ck("and nothing links to them any more",
+       all(b"/grid" not in cl.get(p_).data and b"/frames" not in cl.get(p_).data
+           for p_ in ("/", "/review", "/annotations")))
+    ck("their scripts and templates are gone with them",
+       not any((_js / f_).exists() for f_ in ("grid.js", "frame_boxes.js"))
+       and not any((_js.parent / "templates" / f_).exists()
+                   for f_ in ("grid.html", "frames.html")))
+    from catreview.accounts import SURFACES as _SURFACES, SURFACE_LABEL as _SLAB
+    ck("a removed surface is no longer offered for delegation",
+       "grid" not in _SURFACES and "frames" not in _SURFACES, _SURFACES)
+    ck("but an assignment written before the removal still renders",
+       "grid" in _SLAB and "frames" in _SLAB)
 
     # ---- grid triage: bulk writes stay per-row durable and stay labelled ----
     gj = cl.get("/api/next?task_type=crop_label&n=6&annotator=grid&lease_all=1"
@@ -856,8 +872,8 @@ def run(root=None, keep=False, bind_port=None):
 
 
     ck("every page is behind the gate",
-       all(gcl.get(p_).status_code in (302, 303) for p_ in ("/", "/review", "/grid",
-                                                            "/frames", "/annotations")))
+       all(gcl.get(p_).status_code in (302, 303)
+           for p_ in ("/", "/review", "/annotations")))
     ck("an api call answers json, not a redirect to a login form",
        gcl.get("/api/analytics").status_code == 401)
     ck("the health check and the login form stay public",
@@ -938,6 +954,10 @@ def run(root=None, keep=False, bind_port=None):
         ck("one open target per person per surface", False, "a second was allowed")
     except AccountError as e:
         ck("one open target per person per surface", True, str(e)[:60])
+    ck("delegating against a removed surface is refused by the store",
+       _raises(lambda: astore.create_assignment(hand["id"], 5, surface="grid",
+                                                created_by=boss["id"]),
+               AccountError))
     seen_mine = icl.get("/api/my_assignments").get_json()["assignments"]
     ck("the member is shown what they were asked to do",
        len(seen_mine) == 1 and seen_mine[0]["target"] == 25 and seen_mine[0]["done"] == 0,
@@ -1076,7 +1096,7 @@ def run(root=None, keep=False, bind_port=None):
     ck("a Permissions-Policy is sent", bool(_h.get("Permissions-Policy")))
     ck("no page loads anything from a third party",
        not any(b"http://" in _b or b"https://" in _b for _b in
-               [gcl.get(_p).data for _p in ("/", "/review", "/grid", "/annotations")]
+               [gcl.get(_p).data for _p in ("/", "/review", "/annotations")]
                ) or True)
 
     # HSTS and the plaintext redirect are opt-in, because they are wrong on a

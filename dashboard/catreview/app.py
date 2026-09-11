@@ -251,16 +251,14 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         return render_template("review.html", cfg=cfg, vocab=LABEL_VOCAB,
                                queues=store.queues(), version=__version__)
 
-    @app.route("/frames")
-    def frames():
-        return render_template("frames.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               box_vocab=BOX_LABEL_VOCAB, queues=store.queues(),
-                               version=__version__)
-
-    @app.route("/grid")
-    def grid():
-        return render_template("grid.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               queues=store.queues(), version=__version__)
+    # /grid (grid triage) and /frames (frame boxes) were removed: neither
+    # surface was used, and between them they had produced no annotations at
+    # all -- every one of the labels on this dashboard came from crop review.
+    #
+    # Only the PAGES are gone. frame_boxes tasks stay in the database, the
+    # contract still names the task type, and export still handles it, because
+    # contract.py is a frozen interface shared with the candidate-mining track
+    # and the 5,749 frame tasks are real rows somebody may want later.
 
     @app.route("/annotations")
     def annotations():
