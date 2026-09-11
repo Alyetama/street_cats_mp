@@ -99,7 +99,11 @@ CSP = ("default-src 'self'; "
 
 # Paths reachable without a session. Everything else needs one.
 PUBLIC_PREFIXES = ("/static/",)
-PUBLIC_PATHS = frozenset({"/login", "/logout", "/healthz", "/invite",
+# /logout is NOT public: it is a POST guarded by the CSRF gate like every
+# other state change. It used to be, and it also answered GET, so
+# <img src="https://dash/logout"> on any page on the internet ended every one
+# of the viewer's sessions -- the epoch bump is deliberately account-wide.
+PUBLIC_PATHS = frozenset({"/login", "/healthz", "/invite",
                           # empty, and the browser asks for it before signing in
                           "/favicon.ico"})
 
@@ -622,6 +626,11 @@ def install(app, cfg, store, labels=None):
         account's other sessions too. That is the honest trade, and the button
         says so.
         """
+        if request.method == "GET":
+            # A GET is something a page elsewhere can cause with an <img> tag,
+            # so it drops this browser's cookie and nothing more. Ending the
+            # account's other sessions is the POST, behind the CSRF gate.
+            return _clear_cookie(make_response(redirect(url_for("login"))))
         if g.user:
             store.bump_session_epoch(g.user["id"])
         return _clear_cookie(make_response(redirect(url_for("login"))))
@@ -684,13 +693,17 @@ def install(app, cfg, store, labels=None):
         return render_template("account.html", cfg=cfg, msg=msg, err=err)
 
     # -- administration ----------------------------------------------------
-    def _admin_page(error=None, status=200):
-        return render_template(
+    def _admin_page(error=None, status=200, new_invite=None):
+        resp = make_response(render_template(
             "admin.html", cfg=cfg, users=store.list_users(),
             invites=store.list_invites(), roles=acct.ROLES,
             surfaces=acct.SURFACES, surface_label=acct.SURFACE_LABEL,
             assignments=with_progress(store.list_assignments()),
-            new_invite=request.args.get("token"), error=error), status
+            new_invite=new_invite, error=error), status)
+        if new_invite:
+            # a page with a live invitation on it is not one to keep
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @app.route("/admin", methods=["GET"])
     @require_admin
@@ -739,6 +752,14 @@ def install(app, cfg, store, labels=None):
     @app.route("/admin/invite", methods=["POST"])
     @require_admin
     def admin_invite():
+        """Mint an invitation and show its link once, on this response.
+
+        It used to redirect to /admin?token=<the invitation>, which put a live
+        credential into the URL bar, the browser history, the Referer of every
+        subsequent request from that page, and any access log in front of the
+        app. The token is rendered into the page this POST returns and is
+        never part of a request line.
+        """
         try:
             hours = float(request.form.get("hours") or 48)
             token, _ = store.create_invite(
@@ -747,7 +768,7 @@ def install(app, cfg, store, labels=None):
                 actor_role=g.user["role"])
         except (acct.AccountError, ValueError) as e:
             return _admin_page(str(e), 400)
-        return redirect(url_for("admin", token=token))
+        return _admin_page(new_invite=token)
 
     @app.route("/admin/user", methods=["POST"])
     @require_admin

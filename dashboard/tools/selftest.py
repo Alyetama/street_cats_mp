@@ -1010,9 +1010,15 @@ def run(root=None, keep=False, bind_port=None):
        acl.post("/admin/invite",
                 data={"csrf": atok, "role": "owner", "hours": "48"}).status_code == 400)
     _inv = gcl.post("/admin/invite", data={"csrf": tok, "role": "owner", "hours": "48"})
-    ck("the owner still can", _inv.status_code in (302, 303)
-       and "/login" not in (_inv.headers.get("Location") or ""),
+    _invbody = _inv.get_data(as_text=True)
+    ck("the owner still can",
+       _inv.status_code == 200 and "/invite/" in _invbody, _inv.status_code)
+    ck("a new invitation is shown on the page, not put in the URL",
+       _inv.status_code == 200 and "Location" not in _inv.headers
+       and _inv.headers.get("Cache-Control") == "no-store",
        _inv.headers.get("Location"))
+    ck("and the members page no longer takes an invitation from a query parameter",
+       ("z" * 43) not in gcl.get("/admin?token=" + "z" * 43).get_data(as_text=True))
 
     # ---- browser hardening and transport ----
     _h = gcl.get("/").headers
@@ -1205,6 +1211,21 @@ def run(root=None, keep=False, bind_port=None):
     ck("signing out revokes the token, not just the cookie",
        astore.by_id(m1["id"])["session_epoch"] > before_epoch,
        "%s -> %s" % (before_epoch, astore.by_id(m1["id"])["session_epoch"]))
+
+    # ---- signing out is a POST, and a guarded one ----
+    _lcl2, _ltok2 = _signin("secother", "amber-lantern-88")
+    _ep0 = astore.by_name("secother")["session_epoch"]
+    _img = _lcl2.get("/logout")                 # what <img src="/logout"> does
+    ck("a GET to /logout does not end the account's other sessions",
+       astore.by_name("secother")["session_epoch"] == _ep0,
+       "%s -> %s" % (_ep0, astore.by_name("secother")["session_epoch"]))
+    _lcl3, _ltok3 = _signin("secother", "amber-lantern-88")
+    ck("a POST to /logout without the csrf token is refused",
+       _lcl3.post("/logout").status_code == 403
+       and astore.by_name("secother")["session_epoch"] == _ep0)
+    ck("and with it, every session for that account ends",
+       _lcl3.post("/logout", data={"csrf": _ltok3}).status_code in (302, 303)
+       and astore.by_name("secother")["session_epoch"] > _ep0)
 
     # ---- a cross-site form cannot sign somebody in ----
     xcl = gapp.test_client()
