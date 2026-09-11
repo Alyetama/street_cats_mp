@@ -14,7 +14,11 @@
   </nav>
   <span class="who">
   {% if require_login %}
-    {% if is_admin %}<a href="/admin">Members</a>{% endif %}
+    {# a control in the account row, not a section tab: it sits beside Sign out
+       and is styled to match it. Still an <a>, because it is navigation --
+       middle-click, open-in-new-tab and the screen-reader announcement all
+       come free, and a real <button> would need script to go anywhere. #}
+    {% if is_admin %}<a href="/admin" class="btn ghost">Members</a>{% endif %}
     <a href="/account" class="pill" title="Your labels are recorded under this name">
       <span class="dot" style="color:var(--cat)"></span>{{ user.username }}</a>
     <form method="post" action="/logout" style="display:inline">
