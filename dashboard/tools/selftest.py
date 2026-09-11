@@ -404,6 +404,28 @@ def run(root=None, keep=False, bind_port=None):
     ck("the cap still has a press highlight under its own name",
        "classList.add('lit')" in _cj0 and ".cap.lit{" in _css0)
 
+    # the filtered denominator has to survive a write, or the readout reverts
+    # to the whole queue the moment the first label lands
+    _fq = cl.get("/api/next?task_type=crop_label&n=1&annotator=cnt"
+                 "&camera_type=" + (_cam or "x")).get_json() if True else None
+    if _cam and _fq["tasks"]:
+        _lab = cl.post("/api/label", json={"cand_id": _fq["tasks"][0]["cand_id"],
+                                           "label": "cat", "annotator": "cnt",
+                                           "camera_type": _cam}).get_json()
+        ck("a filtered count survives a write, so the readout stays honest",
+           isinstance(_lab["stats"].get("n_matching"), int),
+           _lab["stats"].get("n_matching"))
+        _sk2 = cl.post("/api/skip", json={"cand_id": _fq["tasks"][0]["cand_id"],
+                                          "annotator": "cnt",
+                                          "camera_type": _cam}).get_json()
+        ck("and a deferral carries it too",
+           isinstance(_sk2["stats"].get("n_matching"), int))
+    ck("an empty queue under a filter is explained by the filter, not by leases",
+       "no candidate matches the" in _cjs
+       and "held by another reviewer" in _cjs)
+    ck("the readout leads with the filtered number when one is set",
+       "left in this filter" in _cjs)
+
     # ---- the undo toast ----
     # The stacking and the five-second expiry are exercised directly against
     # common.js elsewhere; these keep the contract it depends on from drifting.
@@ -421,8 +443,8 @@ def run(root=None, keep=False, bind_port=None):
        "dropUndoToast(j.cand_id)" in _cj)
     ck("each undo toast carries the crop it is offering to take back",
        "thumb: cropUrl(t)" in _cj and "act-thumb" in _cm)
-    ck("a thumbnail that will not load removes itself rather than sitting broken",
-       "im.onerror = () => im.remove()" in _cm)
+    ck("a thumbnail that will not load removes itself and re-lays the stack",
+       "im.remove(); CR._stackFlashes();" in _cm)
     ck("and it reuses the url the crop view already fetched, so it costs no render",
        "the exact URL the crop view used" in _cj)
     ck("the thumbnail is a fixed box, so the stack cannot jump per candidate",

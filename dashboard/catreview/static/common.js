@@ -175,7 +175,7 @@ const CR = {
       im.loading = 'eager';
       // a missing source file must not leave a broken-image glyph sitting in
       // the toast -- the toast is still useful without the picture
-      im.onerror = () => im.remove();
+      im.onerror = () => { im.remove(); CR._stackFlashes(); };
       im.src = opts.thumb;
       d.appendChild(im);
     }

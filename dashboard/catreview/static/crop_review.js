@@ -209,11 +209,21 @@ function render() {
     im.hidden = true;                 // else the broken-image icon and alt text show
     $('well').classList.add('done');
     $('imgstatus').textContent = '';
+    // Why the screen is empty. A filter that matches nothing is not the same
+    // answer as a queue that is finished, and it used to be reported as the
+    // latter -- "held by another reviewer or deferred by you" -- which sends
+    // somebody looking for a problem that is not there.
+    const nf = Object.keys(activeFilters()).length;
+    const status = nf
+      ? ('no candidate matches the ' + nf + (nf === 1 ? ' filter' : ' filters') +
+         ' you have set. Widen them, or press clear in "narrow the queue".')
+      : ((lastStats && lastStats.n_remaining)
+         ? ('nothing more to show here — ' + lastStats.n_remaining +
+            ' still unlabelled, held by another reviewer or deferred by you')
+         : 'every task in this queue has a human label');
     CR.kv($('meta'), [
-      ['status', (lastStats && lastStats.n_remaining)
-        ? ('nothing more to show here — ' + lastStats.n_remaining +
-           ' still unlabelled, held by another reviewer or deferred by you')
-        : 'every task in this queue has a human label'],
+      ['status', status],
+      ['filters', nf || null],
       ['deferred', (lastStats && lastStats.n_skipped) || null]]);
     $('adv').innerHTML = '<p class="note">Nothing to show.</p>';
     return;
@@ -281,8 +291,16 @@ function setStats(s) {
   s = lastStats;
   paintStrip();
   if (!s) return;
+  paintCount(s);
   const tot = (s.n_tasks !== undefined) ? s.n_tasks : '?';
   let txt = CH0(s.n_labeled) + ' / ' + CH0(tot) + ' labelled · ' + CH0(s.n_remaining) + ' left';
+  // With a filter on, the queue-wide "left" is not the number in front of the
+  // reviewer. Quoting it alone read as 16,152 waiting while the screen was
+  // empty, so the filtered count leads and the queue total follows it.
+  if (s.n_matching !== undefined && s.n_matching !== null) {
+    txt = CH0(s.n_matching) + ' left in this filter · ' + CH0(s.n_remaining) +
+          ' in the whole queue';
+  }
   if (inflight) txt += ' · saving ' + inflight;
   if (keyq.length) txt += ' · queued ' + keyq.length;
   $('progress').textContent = txt;
@@ -598,6 +616,10 @@ async function withdraw(t, label) {
 }
 
 function offerUndo(t, label) {
+  // Relabelling the same candidate would otherwise leave the first toast in
+  // place with nothing able to dismiss it, still offering to undo a label that
+  // has already been replaced.
+  dropUndoToast(t.cand_id);
   const toast = CR.actionToast({
     text: 'Saved ' + CR.nice(label) + ' · ' + t.cand_id,
     // the exact URL the crop view used, corrected rectangle and all, so the

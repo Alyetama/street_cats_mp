@@ -33,7 +33,10 @@
         <select id="f-type">
           <option value="all">all</option>
           <option value="crop_label">crop_label</option>
-          <option value="frame_boxes">frame_boxes</option>
+          {# frame_boxes is not offered: that surface was removed, there are no
+             labels of that type and no deferrals on one, so the option could
+             only ever return an empty page. The value is still accepted by the
+             API for anything that already links to it. #}
         </select>
       </label>
       <label class="field micro" id="w-order">order

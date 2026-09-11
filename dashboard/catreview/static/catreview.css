@@ -633,7 +633,7 @@ dl.kv dd{
 #filters summary:hover{color:var(--ink)}
 .note.warn{border-left:3px solid var(--acc);padding-left:9px;margin:8px 0 2px}
 
-.flash.act{display:flex;align-items:center;gap:12px}
+.flash.act{display:flex;align-items:center;gap:12px;width:420px}
 /* The same URL the main view just loaded, so it is normally a cache hit and
    costs no second render. Fixed box with object-fit, because a crop can be any
    aspect ratio and a toast that changes height per candidate would make the
@@ -642,7 +642,12 @@ dl.kv dd{
   flex:0 0 auto;width:44px;height:44px;object-fit:cover;
   border-radius:var(--r-sm);border:1px solid var(--line-2);background:var(--ground);
 }
-.flash.act .act-text{flex:1 1 auto}
+/* One line, always. The stack is laid out by measuring each toast, so a toast
+   whose height depends on a wrapping candidate id -- or on whether its picture
+   loaded -- makes the spacing wrong for every toast above it. */
+.flash.act .act-text{
+  flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
 .flash.act .btn{flex:0 0 auto}
 
 /* The page could not reach the API. Unlike a toast, this stays until a load

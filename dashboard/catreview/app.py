@@ -538,6 +538,22 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         rep = load_into(store, cfg.queue_dir, only=body.get("queue"))
         return jsonify(loaded=rep, queues=public_queues())
 
+    def _counts(queue, task_type, annotator, source_pool=None, filters=None):
+        """The counts a client draws its readout from.
+
+        n_matching rides along whenever a filter is active, on every route that
+        returns stats -- not just /api/next. Without it the panel's "1,904
+        candidates match" froze at page load while the reviewer worked through
+        them, and the progress readout went back to quoting the whole queue the
+        moment the first label was saved.
+        """
+        st = dict(store.counts(queue, task_type, annotator))
+        if filters:
+            st["n_matching"] = store.match_count(
+                queue=queue, task_type=task_type, annotator=annotator,
+                source_pool=source_pool, filters=filters)
+        return st
+
     def _batch(queue, task_type, source_pool, annotator, n, exclude=None,
                include_skipped=False, lease_head=True, lease_all=False,
                thumbs=False, filters=None):
@@ -588,6 +604,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                 queue=q, task_type=tt, annotator=a,
                 source_pool=request.args.get("source_pool"), filters=f)
         return jsonify(tasks=tasks, stats=st, filters=f)
+
 
     @app.route("/api/task/<cand_id>")
     def api_task(cand_id):
@@ -649,8 +666,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                      rec["annotator"], want, exclude=ex,
                      filters=_filters(b)) if want > 0 else []
         return jsonify(ok=True, saved=rec, tasks=nxt,
-                       stats=store.counts(b.get("queue"), b.get("task_type"),
-                                          rec["annotator"]))
+                       stats=_counts(b.get("queue"), b.get("task_type"),
+                                     rec["annotator"], b.get("source_pool"),
+                                     _filters(b)))
 
     # ---------------- bulk review (grid triage) ----------------
     # Grid triage is a throughput tool for a pool of 16k candidates: a page of
@@ -780,7 +798,8 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                      thumbs=bool(b.get("lease_all")),
                      filters=_filters(b)) if want > 0 else []
         return jsonify(ok=True, skipped=cands[0], skipped_ids=cands, tasks=nxt,
-                       stats=store.counts(b.get("queue"), b.get("task_type"), a))
+                       stats=_counts(b.get("queue"), b.get("task_type"), a,
+                                     b.get("source_pool"), _filters(b)))
 
     @app.route("/api/release", methods=["POST"])
     def api_release():
