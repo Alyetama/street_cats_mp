@@ -55,6 +55,21 @@ class Config:
         self.image_roots = tuple(
             Path(p).resolve() for p in (tuple(roots) + DEFAULT_IMAGE_ROOTS + (str(self.root),))
         )
+        # Subtrees no picture may ever come from, whatever the roots say.
+        #
+        # The project root is an image root -- a queue may legitimately point at
+        # frames anywhere under it -- and that alone made data/auth, which holds
+        # the accounts database and the session signing key, an allowed
+        # directory. `path_allowed` is the boundary the /img routes trust, so
+        # the deny list is checked there and takes precedence: an operator who
+        # adds a broad CATDASH_IMAGE_ROOTS cannot re-open these by accident.
+        self.denied_roots = tuple(Path(p).resolve() for p in (
+            self.auth_dir,                       # password hashes, session.key
+            self.labels_dir,                     # labels.sqlite + journal + exports
+            self.root / "dashboard",             # the source, and the render cache
+            self.root / "logs",
+            self.root / "models",
+        ))
         # Browsing view sizes.
         self.grid_thumb_px = 320      # contact-sheet tile
         self.crop_view_px = 640
@@ -64,19 +79,39 @@ class Config:
         self.jpeg_quality = 86
 
     def ensure_dirs(self):
+        # 0750, not the 0775 this box's umask produces: the queue files, the
+        # annotation database, the exports and the rendered crops are all
+        # derived from participant imagery, and none of them has a reader
+        # outside the lab group.
         for d in (self.queue_dir, self.labels_dir, self.export_dir, self.cache_dir):
             d.mkdir(parents=True, exist_ok=True)
+            try:
+                d.chmod(0o750)
+            except OSError:
+                pass
         self.auth_dir.mkdir(parents=True, exist_ok=True)
         try:
             self.auth_dir.chmod(0o700)
         except OSError:
             pass
 
+    # What /img may ever hand back. A picture route that will serve any
+    # extension is a file-read primitive wearing an <img> tag.
+    IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"})
+
     def path_allowed(self, p):
         try:
             rp = Path(p).resolve()
         except OSError:
             return False
+        if rp.suffix.lower() not in self.IMAGE_SUFFIXES:
+            return False
+        for bad in self.denied_roots:
+            try:
+                rp.relative_to(bad)
+                return False             # deny wins over any allow below
+            except ValueError:
+                continue
         for root in self.image_roots:
             try:
                 rp.relative_to(root)

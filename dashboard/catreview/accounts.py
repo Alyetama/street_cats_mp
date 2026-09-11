@@ -47,9 +47,14 @@ RANK = {"owner": 2, "admin": 1, "member": 0}
 
 # The surfaces a delegated target can be set against. They are the review
 # pages, because "do 500" only means something if it says 500 of what.
-SURFACES = ("any", "crop", "grid", "frames")
+#
+# `grid` and `frames` are no longer offered -- those pages were removed. The
+# CHECK constraint in the schema still accepts them and SURFACE_LABEL still
+# names them, deliberately: an assignment written before the removal has to
+# keep rendering rather than raising a KeyError on the members page.
+SURFACES = ("any", "crop")
 SURFACE_LABEL = {"any": "any review", "crop": "crop review",
-                 "grid": "grid triage", "frames": "frame boxes"}
+                 "grid": "grid triage (removed)", "frames": "frame boxes (removed)"}
 TARGET_MAX = 1_000_000
 
 # scrypt at 32 MiB. maxmem MUST be passed: OpenSSL defaults it to 32MB, which
@@ -75,12 +80,6 @@ RESERVED = frozenset({
     "owner", "owners", "dashboard", "catreview", "streetcats", "<user>",
 })
 
-PASSWORD_MIN = 10
-COMMON_PASSWORDS = frozenset("""
-password password1 password123 12345678 123456789 1234567890 qwertyuiop
-letmein00 iloveyou1 welcome123 admin1234 dashboard changeme1 sunshine1
-football1 baseball1 trustno1! monkey1234 dragon1234 passw0rd! qwerty1234
-""".split())
 
 # How stale "last seen" may get before a request writes it again. Every
 # request resolves a session and so already holds the row; the read is free
@@ -301,20 +300,234 @@ def check_username(name):
     return n
 
 
-def check_password(password, username=None):
+# ── password policy ───────────────────────────────────────────────────────
+# Length first, character classes never. A twelve-character minimum with the
+# obvious choices refused is what actually resists a guessing attack; a rule
+# demanding one capital and one digit produces Password1! and a sticky note.
+#
+# Enforced HERE, in the store, not in the browser: check_password is on the
+# only three paths that can ever set a password -- create_user, set_password
+# (the account page and the passwd command) and redeem_invite -- so posting
+# straight at the endpoint meets the same rules the form does.
+PASSWORD_MIN = 12
+PASSWORD_MAX = 1024
+
+# Optional extra wordlist, one entry per line. Point it at a downloaded breach
+# list (rockyou, SecLists, the HIBP top-N) to widen the refusal set without a
+# code change; the checks below stand on their own if it is absent.
+ENV_PASSWORD_WORDLIST = "CATDASH_PASSWORD_WORDLIST"
+SYSTEM_WORDLISTS = ("/usr/share/dict/cracklib-small", "/usr/share/dict/words")
+
+# The passwords that appear at the top of every breach corpus, plus the ones
+# long enough to clear a twelve-character rule and still be first guesses.
+# Compared after casefolding and after the suffix/leet reduction below, so
+# `Password123!`, `P@ssw0rd2026` and `passwordpassword` are all refused by way
+# of `password`.
+COMMON_PASSWORDS = frozenset("""
+password passwort contrasena motdepasse senha wachtwoord passwords passworld
+qwerty qwertyuiop qwertyuiopasdfghjkl azerty qwertz asdfgh asdfghjkl zxcvbn
+zxcvbnm qazwsx qazwsxedc 1qaz2wsx 1q2w3e4r 1q2w3e4r5t qwer1234 qwerty123
+123456 1234567 12345678 123456789 1234567890 12345678910 987654321
+abcdefgh abcdefghij abcdefghijkl abc123 abcd1234 a1b2c3d4 aaaaaaaa
+letmein letmeinnow openthedoor iloveyou ilovemymum ilovemydog ilovemycat
+welcome welcomehome welcometomyworld admin administrator adminadmin root
+toor guest default changeme changeit secret topsecret trustno1 whatever
+sunshine princess dragon monkey football baseball basketball superman
+batman pokemon starwars starwars1 jesuschrist godisgood godislove
+computer internet samsung google facebook whatsapp instagram netflix
+michaeljackson elizabeth charlotte alexander christopher jennifer
+liverpool manchester arsenal chelsea barcelona realmadrid juventus
+thankyouforyourhelp passwordpassword loveyouforever forgotpassword
+correcthorsebatterystaple letmeinplease keepmesignedin rememberme
+university dissertation research annotation labelling labeling
+catdashboard streetcats catreview biodiversity mapillary
+summer winter spring autumn january february september december
+monday tuesday wednesday thursday friday saturday sunday
+""".split())
+
+# Keyboard runs and alphabet/number runs, checked as substrings.
+_WALKS = (
+    "qwertyuiop", "asdfghjkl", "zxcvbnm", "azertyuiop", "qwertzuiop",
+    "abcdefghijklmnopqrstuvwxyz", "0123456789", "9876543210",
+    "1qaz2wsx3edc", "1q2w3e4r5t", "qazwsxedcrfv",
+)
+
+# Digits people append: a year is not entropy.
+_SUFFIX_RE = re.compile(r"[^a-z]+$")
+_PREFIX_RE = re.compile(r"^[^a-z]+")
+# Two tables, because the common substitutions are ambiguous: 1 stands for
+# both l and i, and `Adm1n1strator` only reduces to a dictionary word under
+# the second reading.
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a", "5": "s",
+                       "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
+                       "!": "i", "|": "l"})
+_LEET_ALT = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+                           "7": "t", "8": "b", "9": "g", "@": "a", "$": "s",
+                           "!": "l", "|": "i"})
+
+_WORDS = {"set": None}
+
+
+def _wordlist():
+    """Extra refused passwords, read once. Missing file is not an error."""
+    if _WORDS["set"] is not None:
+        return _WORDS["set"]
+    out = set()
+    paths = [p for p in (os.environ.get(ENV_PASSWORD_WORDLIST, ""),) if p]
+    paths += list(SYSTEM_WORDLISTS)
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    w = line.strip().casefold()
+                    # anything shorter than 4 is noise against a 12-char
+                    # minimum: it would only ever match as a base word, and
+                    # "cat" appearing inside a passphrase is not a weakness
+                    if len(w) >= 4:
+                        out.add(w)
+        except OSError:
+            continue
+    _WORDS["set"] = out
+    return out
+
+
+def _reduce(pw):
+    """The shapes a guesser tries around one base word.
+
+    `P@ssw0rd2026!` and `password` are the same guess with decoration, so the
+    decoration comes off before the lists are consulted.
+    """
+    forms = {pw.casefold()}
+    # Strip and un-leet in both orders and to a fixed point: `P@ssw0rd2026`
+    # only reduces to `password` if the trailing digits come off before the
+    # zero in the middle is read as an o, and `passw0rd!` only if it happens
+    # the other way round.
+    for _ in range(4):
+        grown = set(forms)
+        for f in forms:
+            grown.add(f.translate(_LEET))
+            grown.add(f.translate(_LEET_ALT))
+            grown.add(_SUFFIX_RE.sub("", _PREFIX_RE.sub("", f)))
+            grown.add(re.sub(r"[^a-z0-9]", "", f))
+            # a word typed twice is one word
+            half = len(f) // 2
+            if half and len(f) % 2 == 0 and f[:half] == f[half:]:
+                grown.add(f[:half])
+        grown = {f for f in grown if f}
+        if grown == forms:
+            break
+        forms = grown
+    return forms
+
+
+def _runs(pw):
+    """The longest run of one repeated character, and of a keyboard walk."""
+    longest = 1
+    run = 1
+    for i in range(1, len(pw)):
+        run = run + 1 if pw[i] == pw[i - 1] else 1
+        longest = max(longest, run)
+    low = pw.casefold()
+    walk = 0
+    for w in _WALKS:
+        for n in range(len(low), 3, -1):
+            if n <= walk:
+                break
+            for i in range(0, len(low) - n + 1):
+                seg = low[i:i + n]
+                if seg in w or seg[::-1] in w:
+                    walk = max(walk, n)
+                    break
+            if walk >= n:
+                break
+    return longest, walk
+
+
+def password_problem(password, username=None):
+    """The reason this password is refused, or None if it is acceptable.
+
+    A string rather than a boolean because the person typing it has to be told
+    what to change, and a message that only says "invalid" produces another
+    guess from the same small set.
+    """
     pw = password or ""
     if len(pw) < PASSWORD_MIN:
-        raise AccountError("Use at least %d characters." % PASSWORD_MIN)
-    if len(pw) > 1024:
-        raise AccountError("That password is longer than 1024 characters.")
-    low = pw.casefold()
-    if low in COMMON_PASSWORDS:
-        raise AccountError("That is one of the first passwords anybody tries.")
-    if username and normalise_username(username) and normalise_username(username) in low:
-        raise AccountError("Do not put your username in your password.")
-    if len(set(pw)) < 5:
-        raise AccountError("That password repeats too few different characters.")
-    return pw
+        return ("Use at least %d characters. Three or four unrelated words are "
+                "easier to remember than a short one with symbols in it."
+                % PASSWORD_MIN)
+    if len(pw) > PASSWORD_MAX:
+        return "That password is longer than %d characters." % PASSWORD_MAX
+    if pw.strip() != pw:
+        return "A password cannot start or end with a space."
+
+    forms = _reduce(pw)
+    if forms & COMMON_PASSWORDS:
+        return ("That is one of the passwords a guessing attack tries first, "
+                "with or without the digits on the end.")
+    words = _wordlist()
+    if words and (forms & words):
+        return ("That is a dictionary word, or a dictionary word with digits "
+                "added. Use several unrelated words instead.")
+
+    # Compared with the punctuation taken out of both, so `monica.lasky`
+    # still matches `MonicaLasky2026`.
+    def _bare(text):
+        return re.sub(r"[^a-z0-9]", "", (text or "").casefold())
+
+    bare_pw = _bare(pw)
+    if username:
+        norm = _bare(normalise_username(username))
+        # 4, not 3: a three-letter username is a substring of half the
+        # dictionary -- "ann" is inside "marmalade" -- and rejecting every
+        # passphrase that happens to contain it teaches people to pick worse
+        # ones. The attack this stops is `monica.lasky` -> `MonicaLasky2026`,
+        # which needs a name long enough to carry the password on its own.
+        if norm and len(norm) >= 4 and norm in bare_pw:
+            return "Do not put your username in your password."
+    for name in ("catreview", "catdash", "streetcats", "dashboard", "annotate"):
+        if name in bare_pw:
+            return "Do not put the name of this site in your password."
+
+    distinct = len(set(pw))
+    if distinct < 6:
+        return ("That password repeats too few different characters (%d). "
+                "Length made of one or two characters is not length." % distinct)
+    repeat, walk = _runs(pw)
+    if repeat >= 4:
+        return "That password repeats one character %d times in a row." % repeat
+    if walk >= 6:
+        return ("That password is a run straight along the keyboard, which is "
+                "near the front of every guessing list.")
+    if pw.isdigit():
+        return ("An all-digit password is guessed at a rate a slow hash cannot "
+                "save you from. Add words.")
+    return None
+
+
+def password_score(password, username=None):
+    """0-4, for the strength meter. Never the gate -- password_problem is.
+
+    Deliberately conservative: the meter exists to push somebody from
+    "acceptable" to "good", not to bless anything password_problem refused.
+    """
+    pw = password or ""
+    if password_problem(pw, username):
+        return 0
+    score = 1
+    if len(pw) >= 16:
+        score += 1
+    if len(pw) >= 20:
+        score += 1
+    if len(set(pw)) >= 12:
+        score += 1
+    return min(4, score)
+
+
+def check_password(password, username=None):
+    problem = password_problem(password, username)
+    if problem:
+        raise AccountError(problem)
+    return password or ""
 
 
 # ── the store ─────────────────────────────────────────────────────────────
@@ -799,6 +1012,22 @@ class Accounts:
         return out
 
     # -- login throttling --------------------------------------------------
+    #
+    # Two keys, not one. The address answers "is this machine guessing"; the
+    # account answers "is this account being guessed at", which is the question
+    # a password spray from a thousand addresses asks and an address-only
+    # counter never hears. They are separate rows so that locking one never
+    # locks the other -- an account under attack must not become a way to lock
+    # its owner out for ever, which is why the account key's ceiling is lower.
+    @staticmethod
+    def account_key(username):
+        return "user:" + normalise_username(username)
+
+    def locked_for_any(self, *sources, **kw):
+        """The longest wait any of these keys imposes."""
+        now = kw.get("now")
+        return max([self.locked_for(s, now=now) for s in sources if s] or [0])
+
     def locked_for(self, source, now=None):
         """Seconds this source must wait, or 0."""
         now = int(time.time() if now is None else now)

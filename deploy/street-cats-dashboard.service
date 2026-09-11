@@ -1,0 +1,79 @@
+[Unit]
+Description=street_cats_mp cat review dashboard
+Documentation=file://<path-to-repo>/docs/dashboard.md
+# The repo, the annotation database, the accounts database and the signing key
+# all live on an external drive. Without this the unit can start before <drive>
+# is mounted, fail to find its working directory, and burn its restart budget
+# before the disk arrives.
+RequiresMountsFor=<path-to-drives>/<drive>
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<user>
+Group=<user>
+WorkingDirectory=<path-to-repo>
+Environment=PYTHONUNBUFFERED=1
+
+# Behind the Cloudflare tunnel, so X-Forwarded-Proto and X-Forwarded-For come
+# from cloudflared and not from the client. Without this the app ignores both:
+# it would never mark the session cookie Secure, and it would count every
+# visitor on earth as one address for login throttling, so one stranger's six
+# wrong passwords would lock out the whole class.
+Environment=CATDASH_TRUSTED_PROXY=1
+
+# Marks the cookie Secure unconditionally, sends HSTS for two years, and
+# 308-redirects anything that did not arrive over TLS.
+#
+# The redirect is the part that had to be checked before turning this on: if
+# cloudflared did not forward X-Forwarded-Proto: https, every request through
+# the tunnel would be redirected to https, the browser would come back through
+# the tunnel, and it would loop. Verified against the live host on
+# 2026-09-11 -- https://<public-host>/login returns 200 and sets the gate
+# cookie with Secure, which it can only do by reading that header -- so
+# over_https_wire() is true for tunnelled requests and the redirect never fires.
+#
+# Cloudflare already 301s http to https at its edge. This is the second lock:
+# it covers anything that reaches the origin without going through the edge,
+# and HSTS is what stops the first plaintext request being made at all.
+#
+# Note for local debugging: with this set, curl http://127.0.0.1:8611/healthz
+# from this box gets a 308 to https://127.0.0.1:8611/. That is the rule working,
+# not a fault. Send -H 'X-Forwarded-Proto: https' to check the origin directly.
+Environment=CATDASH_FORCE_HTTPS=1
+
+# Loopback only. The tunnel is the way in; anything bound to the Tailscale
+# address is also reachable directly by every device on the tailnet, which
+# walks around whatever Cloudflare Access policy sits in front of the tunnel.
+# street-cats-dashboard_config.yml must point at 127.0.0.1:8611 to match.
+ExecStart=<path-to-python:mp14> dashboard/run_dashboard.py serve \
+    --host 127.0.0.1 --port 8611 --annotator <user>
+
+# always, not on-failure: a clean exit is not a failure, and a dashboard that
+# exits cleanly at 05:00 and stays down until someone notices is the same
+# outage either way.
+Restart=always
+RestartSec=15
+
+# 0027, against this box's 002. Everything the service creates -- the render
+# cache, exports, a fresh journal -- is derived from participant imagery and
+# has no reader outside the lab group. The app re-asserts modes on its own
+# files; this catches the rest.
+UMask=0027
+
+# Sandboxing. ProtectHome is read-only rather than on, because the queues point
+# at frames under <path-to-home>/capybara and <path-to-home>/dogs_detection and the
+# picture routes have to read them. If the service fails to start with a
+# permissions error, this block is the first thing to bisect.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -3,6 +3,8 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>catreview &middot; accept invitation</title>
 <link rel="stylesheet" href="/static/catreview.css">
+<script src="/static/pwmeter.js" defer></script>
+<script src="/static/behaviors.js" defer></script>
 </head><body class="gatepage">
 <main class="gate">
   <div class="panel gatecard">
@@ -14,15 +16,18 @@
         it is written into every label you make and cannot be changed afterwards.</p>
       {% if error %}<div class="stale" role="alert"><b>{{ error }}</b></div>{% endif %}
       <form method="post" action="/invite/{{ token }}">
+        <input type="hidden" name="gate" value="{{ gate }}">
         <label class="micro" for="username">username</label>
         <input class="gateinput" id="username" name="username" required autofocus
                autocapitalize="off" autocorrect="off" spellcheck="false"
                autocomplete="username">
         <label class="micro" for="password">password</label>
         <input class="gateinput" id="password" name="password" type="password"
-               autocomplete="new-password" required>
-        <p class="note">At least 10 characters, not your username, and not one of the
-          first passwords anybody tries.</p>
+               autocomplete="new-password" required
+               data-pwmeter data-pwmeter-username-from="username">
+        <p class="note">At least 12 characters, not your username, and not one of the
+          passwords a guessing attack tries first. Several unrelated words are easier
+          to remember and much harder to guess than a short one with symbols in it.</p>
         <button class="btn primary gatebtn" type="submit">Create the account</button>
       </form>
     {% else %}

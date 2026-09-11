@@ -33,6 +33,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     cfg = cfg or Config()
     cfg.ensure_dirs()
     app = Flask(__name__, template_folder="templates", static_folder="static")
+    # A request body is read into memory before any view sees it. Unset, Flask
+    # has no ceiling at all, so one signed-in reviewer posting a large JSON
+    # body is an out-of-memory condition for everyone. The largest legitimate
+    # body here is a 200-item label_batch, which is a few hundred kilobytes.
+    app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
     app.config["CATDASH"] = cfg
     store = LabelStore(cfg.db_path, cfg.journal_path)
     rend = Renderer(cfg)
@@ -45,6 +50,60 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     # turns it on.
     accounts = Accounts(cfg.accounts_db) if require_login else None
     app.config["ACCOUNTS"] = accounts
+
+    # ---- per-account write budget ----------------------------------------
+    # Nothing bounded how fast one account could write. put_label is a durable
+    # write each (BEGIN IMMEDIATE, fsync, a journal line), and label_batch does
+    # 200 per request, so a signed-in reviewer could stamp a fabricated label
+    # on every candidate in the corpus in well under a minute -- the ownership
+    # check added elsewhere stops them destroying ANOTHER reviewer's work, but
+    # not filling the unlabelled remainder with noise.
+    #
+    # A token bucket per account, in process. Deliberately far above human
+    # speed: grid triage is a real tool for sweeping 48 crops at a time and a
+    # fast reviewer doing sweeps back to back must never meet this. It bounds
+    # the damage a script can do in a minute, which is the point.
+    # CATDASH_WRITE_PER_MIN raises or lowers it; the burst is twice a minute's
+    # worth, so a reviewer who has been reading for a while can still empty a
+    # held page in one go.
+    WRITE_PER_MIN_DEFAULT = 600.0
+    ENV_WRITE_PER_MIN = "CATDASH_WRITE_PER_MIN"
+    _buckets = {}
+    _bucket_lock = __import__("threading").Lock()
+
+    def _write_per_min():
+        try:
+            v = float(os.environ.get(ENV_WRITE_PER_MIN, "") or WRITE_PER_MIN_DEFAULT)
+        except (TypeError, ValueError):
+            return WRITE_PER_MIN_DEFAULT
+        return max(1.0, v)
+
+    def _spend(actor, n=1):
+        """Take n tokens for `actor`. False when the bucket is empty."""
+        per_min = _write_per_min()
+        WRITE_BURST = 2.0 * per_min
+        WRITE_REFILL = per_min / 60.0
+        now = time.time()
+        with _bucket_lock:
+            have, when = _buckets.get(actor, (WRITE_BURST, now))
+            have = min(WRITE_BURST, have + (now - when) * WRITE_REFILL)
+            if have < n:
+                _buckets[actor] = (have, now)
+                return False
+            if len(_buckets) > 10000:
+                _buckets.clear()
+            _buckets[actor] = (have - n, now)
+            return True
+
+    def _too_fast(n=1):
+        """A 429, or None. Staff are metered too: a runaway script is a
+        runaway script whoever is signed in to it."""
+        if _spend(who(), n):
+            return None
+        return jsonify(
+            ok=False,
+            error="That is more writes than this account is allowed in a "
+                  "minute. Wait a moment and try again."), 429
 
     def _int(value, default, lo=None, hi=None):
         """A query parameter is whatever the caller typed. int('abc') raised
@@ -86,6 +145,21 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                                      else app.config["DEFAULT_ANNOTATOR"],
                 "require_login": app.config["REQUIRE_LOGIN"]}
 
+    def staff():
+        """Whether this caller may see operational detail and run operations.
+
+        With accounts off (the selftest's business-logic mode, never serving)
+        there is nobody to check, so the answer is yes; with the gate on it is
+        the owner or an administrator and nobody else.
+        """
+        return (not app.config["REQUIRE_LOGIN"]) or authmod.is_admin()
+
+    def staff_only():
+        """403 unless the caller is staff. Returns a response, or None."""
+        if staff():
+            return None
+        return jsonify(ok=False, error="administrators only"), 403
+
     def who():
         """Whose work this is.
 
@@ -123,10 +197,40 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         _EXISTS[path] = (ok, now)
         return ok
 
+    # Columns on a queue row that describe this machine rather than the queue.
+    # source_path is the absolute path of the parquet the queue was loaded
+    # from -- the project root, the data layout and every queue filename --
+    # and it reached members through two routes that the earlier "paths stop
+    # being public" pass missed, because `queues()` selects q.* and neither
+    # caller named its columns. It is invisible on the page, which is exactly
+    # why it survived: it only ever showed up in the JSON.
+    OPERATIONAL_QUEUE_FIELDS = ("source_path", "file_mtime", "file_size")
+
+    def public_queues(rows=None):
+        """Queue rows as a reviewer may see them."""
+        rows = store.queues() if rows is None else rows
+        if staff():
+            return rows
+        out = []
+        for r in rows:
+            d = dict(r)
+            for k in OPERATIONAL_QUEUE_FIELDS:
+                d.pop(k, None)
+            out.append(d)
+        return out
+
+    # Columns a reviewer never needs and that describe this picture's machine
+    # rather than the picture. The browser reaches every image through /img/<view>/
+    # <cand_id>; it has never read a path out of the payload.
+    OPERATIONAL_FIELDS = ("frame_path", "crop_path")
+
     def task_payload(t, cheap=False, stat=True):
         if not t:
             return None
         d = {k: t[k] for k in t}
+        if not staff():
+            for k in OPERATIONAL_FIELDS:
+                d.pop(k, None)
         d["advisory"] = {k: t.get(k) for k in ADVISORY_FIELDS}
         d["has_crop_file"] = _exists(t.get("crop_path")) if stat else None
         d["frame_exists"] = _exists(t.get("frame_path")) if stat else None
@@ -160,30 +264,28 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     @app.route("/")
     def index():
         return render_template("index.html", cfg=cfg, stats=store.stats(),
-                               queues=store.queues(), version=__version__,
+                               queues=public_queues(), version=__version__,
                                schema_version=SCHEMA_VERSION,
                                dogs_port=DOGS_DASHBOARD_PORT)
 
     @app.route("/review")
     def review():
         return render_template("review.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               queues=store.queues(), version=__version__)
+                               queues=public_queues(), version=__version__)
 
-    @app.route("/frames")
-    def frames():
-        return render_template("frames.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               box_vocab=BOX_LABEL_VOCAB, queues=store.queues(),
-                               version=__version__)
-
-    @app.route("/grid")
-    def grid():
-        return render_template("grid.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               queues=store.queues(), version=__version__)
+    # /grid (grid triage) and /frames (frame boxes) were removed: neither
+    # surface was used, and between them they had produced no annotations at
+    # all -- every one of the labels on this dashboard came from crop review.
+    #
+    # Only the PAGES are gone. frame_boxes tasks stay in the database, the
+    # contract still names the task type, and export still handles it, because
+    # contract.py is a frozen interface shared with the candidate-mining track
+    # and the 5,749 frame tasks are real rows somebody may want later.
 
     @app.route("/annotations")
     def annotations():
         return render_template("annotations.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               queues=store.queues(), version=__version__)
+                               queues=public_queues(), version=__version__)
 
     @app.after_request
     def _no_store(resp):
@@ -210,23 +312,59 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     # ---------------- api ----------------
     @app.route("/healthz")
     def healthz():
-        return jsonify(ok=True, app="catreview", version=__version__,
-                       schema_version=store.schema_version(), port=cfg.port,
-                       db=str(cfg.db_path))
+        """Reachable without a session, so it answers the one question a
+        health check asks and nothing else.
+
+        It used to return the absolute path of the annotation database and the
+        port, to anybody on the internet. A liveness probe does not need the
+        filesystem layout of the host, and an attacker choosing where to aim
+        does."""
+        ok = True
+        try:
+            store.schema_version()
+        except Exception:
+            ok = False
+        if staff():
+            return jsonify(ok=ok, app="catreview", version=__version__,
+                           schema_version=store.schema_version(), port=cfg.port,
+                           db=str(cfg.db_path))
+        return jsonify(ok=ok), (200 if ok else 503)
 
     @app.route("/api/config")
     def api_config():
-        d = cfg.as_dict()
-        d.update(image_roots=[str(x) for x in cfg.image_roots],
-                 version=__version__, schema_version=store.schema_version(),
-                 label_vocab=list(LABEL_VOCAB), box_label_vocab=list(BOX_LABEL_VOCAB),
-                 task_types=list(TASK_TYPES), annotator=app.config["DEFAULT_ANNOTATOR"],
-                 dogs_dashboard_port=DOGS_DASHBOARD_PORT)
+        """What the page needs to render, plus — for staff — where things live.
+
+        cfg.as_dict() is the database path, the accounts database path, the
+        export directory and the project root. A reviewer needs the label
+        vocabulary and the thumbnail size; the layout of the server's disks is
+        reconnaissance, and accounts_db names the file holding every password
+        hash."""
+        d = {"label_vocab": list(LABEL_VOCAB),
+             "box_label_vocab": list(BOX_LABEL_VOCAB),
+             "task_types": list(TASK_TYPES),
+             "grid_thumb_px": cfg.grid_thumb_px,
+             }
+        # The build and schema numbers tell a reviewer nothing and tell a
+        # scanner which advisories to try. Staff get them; the page does not
+        # render them for anyone else.
+        if staff():
+            d["version"] = __version__
+            d["schema_version"] = store.schema_version()
+        # DEFAULT_ANNOTATOR is $USER on the server -- the operating-system
+        # account the dashboard runs as. Nothing in the browser reads it (the
+        # pages take the reviewer's name from the session, through the context
+        # processor), and with accounts on it is never used for a write.
+        if staff():
+            d["annotator"] = app.config["DEFAULT_ANNOTATOR"]
+        if staff():
+            d.update(cfg.as_dict())
+            d.update(image_roots=[str(x) for x in cfg.image_roots],
+                     dogs_dashboard_port=DOGS_DASHBOARD_PORT)
         return jsonify(d)
 
     @app.route("/api/queues")
     def api_queues():
-        return jsonify(queues=store.queues())
+        return jsonify(queues=public_queues())
 
     @app.route("/api/stats")
     def api_stats():
@@ -238,7 +376,21 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                             annotator=who(),
                             days=_int(request.args.get("days"), 30, lo=1, hi=365),
                             agreement_for=request.args.get("agreement_for", "all"))
-        a["unreachable_image_roots"] = image_root_report()
+        a["queues"] = public_queues(a.get("queues") or [])
+        # by_annotator is the reviewer roster with a count and a last-active
+        # time per person: who is working, how much, and when they last were.
+        # That is staff reporting, and on a study with student annotators it
+        # is also everyone's productivity visible to their peers. A reviewer
+        # gets their own row and nobody else's.
+        if not staff():
+            me = who()
+            a["by_annotator"] = [r for r in (a.get("by_annotator") or [])
+                                 if r.get("annotator") == me]
+        # the report names absolute directories, so reviewers get the count
+        # (their pictures ARE broken and they should be told) without the paths
+        bad = image_root_report()
+        a["unreachable_image_roots"] = bad if staff() else []
+        a["n_unreachable_tasks"] = sum(r["n_tasks"] for r in bad)
         return jsonify(a)
 
     def image_root_report():
@@ -260,6 +412,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/image_roots")
     def api_image_roots():
+        # a list of absolute directories on the server, and the queues whose
+        # frames are not in them: an operator's diagnostic, not a reviewer's
+        refusal = staff_only()
+        if refusal:
+            return refusal
         return jsonify(image_roots=[str(p) for p in cfg.image_roots],
                        unreachable=image_root_report(),
                        env_var="CATDASH_IMAGE_ROOTS")
@@ -280,7 +437,12 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             win, src = (0, 0, int(W), int(H)), (int(W), int(H))
         else:
             win, src = rend.context_window(t, pad)
+        # Same rule as existing_label on /api/task: a rectangle somebody else
+        # drew is their judgement about the picture, and handing it over both
+        # names their work and nudges the next reviewer toward it.
         label = store.get_label(cand_id)
+        if label and not staff() and label.get("annotator") != who():
+            label = None
         saved = None
         if label and label.get("crop_box"):
             try:
@@ -295,9 +457,18 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/reload", methods=["POST"])
     def api_reload():
+        """Re-read the queue files. Staff only.
+
+        load_into() prunes: task rows the queue file no longer contains are
+        DELETEd, and a label whose task is gone drops out of every view that
+        joins the two. Dropping a queue file in is an operator's act, and so
+        is deciding the server should pick it up."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
         body = request.get_json(silent=True) or {}
         rep = load_into(store, cfg.queue_dir, only=body.get("queue"))
-        return jsonify(loaded=rep, queues=store.queues())
+        return jsonify(loaded=rep, queues=public_queues())
 
     def _batch(queue, task_type, source_pool, annotator, n, exclude=None,
                include_skipped=False, lease_head=True, lease_all=False,
@@ -346,7 +517,15 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         if not t:
             abort(404)
         p = task_payload(t)
-        p["existing_label"] = store.get_label(cand_id)
+        # Another reviewer's verdict, and their name, handed over one cand_id
+        # at a time. That is the same disclosure /api/labels?annotator=all was
+        # closed for, and on a study where the paper reports inter-annotator
+        # agreement, showing a reviewer what somebody else decided is also a
+        # way to contaminate the measurement.
+        existing = store.get_label(cand_id)
+        if existing and not staff() and existing.get("annotator") != who():
+            existing = {"cand_id": cand_id, "labelled_by_someone_else": True}
+        p["existing_label"] = existing
         return jsonify(task=p)
 
     @app.route("/api/label", methods=["POST"])
@@ -354,7 +533,13 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         b = request.get_json(force=True, silent=True)
         if not isinstance(b, dict):
             return jsonify(ok=False, error="a JSON object is required"), 400
+        slow = _too_fast()
+        if slow:
+            return slow
         task = store.get_task(b.get("cand_id", ""))
+        clash = _may_overwrite(b.get("cand_id", ""), who())
+        if clash:
+            return jsonify(ok=False, error=clash), 403
         try:
             label = b.get("label")
             if task and task["task_type"] == "frame_boxes":
@@ -417,11 +602,18 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         if not all(isinstance(it, dict) for it in items):
             return jsonify(ok=False,
                            error="every item must be an object with cand_id and label"), 400
+        slow = _too_fast(len(items))
+        if slow:
+            return slow
         a = who()
         note = b.get("note") or ("grid triage, batch of %d" % len(items))
         saved, failed = [], []
         for it in items:
             try:
+                clash = _may_overwrite(it.get("cand_id", ""), a)
+                if clash:
+                    failed.append({"cand_id": it.get("cand_id"), "error": clash})
+                    continue
                 rec = store.put_label(
                     cand_id=it["cand_id"], label=it.get("label") or b.get("label"),
                     annotator=a, view_used=b.get("view_used") or "grid",
@@ -448,6 +640,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         """
         b = request.get_json(silent=True) or {}
         ids = _id_list(b.get("cand_ids"))[:BATCH_MAX]
+        slow = _too_fast(len(ids) or 1)
+        if slow:
+            return slow
         a = who()
         # same rule as a single withdrawal: a sweep may only take back its own
         refused = []
@@ -462,9 +657,16 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             else:
                 keep.append(c)
         if refused:
-            return jsonify(ok=False, refused=refused,
-                           error="%d of those annotations belong to somebody else"
-                                 % len(refused)), 403
+            # The ids are echoed back only to staff. To a member the list is an
+            # oracle: post 200 candidate ids, read off exactly which ones carry
+            # somebody else's label, and repeat -- a map of who has annotated
+            # what, 200 at a time, from an endpoint that refuses the write.
+            body = {"ok": False,
+                    "error": "%d of those annotations were made by somebody "
+                             "else" % len(refused)}
+            if staff():
+                body["refused"] = refused
+            return jsonify(body), 403
         removed = [c for c in keep if store.delete_label(c, annotator=a) is not None]
         return jsonify(ok=True, removed=removed,
                        stats=store.counts(b.get("queue"), b.get("task_type"), a))
@@ -485,6 +687,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             return jsonify(ok=False, error="cand_id or cand_ids required"), 400
         if len(cands) > BATCH_MAX:
             return jsonify(ok=False, error="at most %d deferrals at once" % BATCH_MAX), 400
+        slow = _too_fast(len(cands))
+        if slow:
+            return slow
         a = who()
         for c in cands:
             store.skip(c, a)
@@ -514,9 +719,14 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/labels")
     def api_labels():
-        # "mine" is the signed-in account; "all" is the only other option
+        # "mine" is the signed-in account; "all" is every reviewer's work and
+        # so is a staff view. A student asking for it got the whole corpus:
+        # every cand_id, every verdict, and the username beside each one --
+        # which is also the list of ids to aim the write endpoints at.
         a = request.args.get("annotator")
         if a is None or (app.config["REQUIRE_LOGIN"] and a != "all"):
+            a = who()
+        if a == "all" and not staff():
             a = who()
         res = store.list_labels(annotator=a, label=request.args.get("label"),
                                 queue=request.args.get("queue"),
@@ -543,6 +753,33 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         res["stats"] = store.stats(request.args.get("queue"))
         return jsonify(res)
 
+    def _may_overwrite(cand_id, actor):
+        """Whether `actor` may write over the label already on this candidate.
+
+        put_label is an ON CONFLICT(cand_id) DO UPDATE: it replaced the label,
+        the boxes AND the annotator, whoever had written them. Withdrawal was
+        already guarded, so a reviewer could not delete somebody else's
+        judgement -- but they could overwrite it, which destroys the same
+        judgement and leaves their own name on the row.
+
+        Normal review never reaches this: next_tasks only serves candidates
+        with no label, and the lease stops two reviewers being handed the same
+        one. It is reachable from the annotations page with "only mine"
+        unticked, and by anyone posting cand_ids at the endpoint.
+
+        Correcting your own stands. An administrator may still adjudicate.
+        """
+        prev = store.get_label(cand_id)
+        if prev is None:
+            return None
+        if not app.config["REQUIRE_LOGIN"] or authmod.is_admin():
+            return None
+        if prev.get("annotator") == actor:
+            return None
+        return ("%s is already annotated by somebody else; ask an "
+                "administrator to adjudicate rather than writing over it"
+                % cand_id)
+
     def _may_withdraw(cand_id):
         """A label belongs to whoever made it.
 
@@ -556,13 +793,19 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             return None, (jsonify(ok=False, error="no label on %s" % cand_id), 404)
         if app.config["REQUIRE_LOGIN"] and not authmod.is_admin():
             if prev.get("annotator") != who():
+                # Named the other reviewer, to anyone who could guess a
+                # cand_id: a way to enumerate the roster one refusal at a time.
                 return None, (jsonify(
                     ok=False,
-                    error="that annotation belongs to %s" % prev.get("annotator")), 403)
+                    error="that annotation was made by somebody else; only its "
+                          "author or an administrator can withdraw it"), 403)
         return prev, None
 
     @app.route("/api/label/<cand_id>", methods=["DELETE"])
     def api_label_delete(cand_id):
+        slow = _too_fast()
+        if slow:
+            return slow
         _, refusal = _may_withdraw(cand_id)
         if refusal:
             return refusal
@@ -574,6 +817,9 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/undo", methods=["POST"])
     def api_undo():
+        slow = _too_fast()
+        if slow:
+            return slow
         b = request.get_json(silent=True) or {}
         a = who()
         # scoped to the page the reviewer is on: `z` in crop review must not
@@ -587,6 +833,16 @@ def create_app(cfg=None, annotator="anon", require_login=True):
 
     @app.route("/api/export", methods=["POST"])
     def api_export():
+        """Write the release artefacts. Staff only.
+
+        It is the whole study in one call: every human label to parquet, a
+        YOLO layout, and a crop layout that symlinks — or with copy_images,
+        copies — every labelled image. A reviewer had no reason to run it and
+        several ways to abuse it, from filling the disk to producing a dump of
+        the corpus in a directory they could then ask the server to serve."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
         b = request.get_json(silent=True) or {}
         if not isinstance(b, dict):
             return jsonify(ok=False, error="a JSON object is required"), 400
@@ -604,6 +860,11 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         return jsonify(rep)
 
     # ---------------- images ----------------
+    # The largest dimension any view may be asked for. Panoramas are
+    # 11000x5500 and ?full=1 still serves the file itself; this bounds the
+    # RENDERED views, whose every distinct size is a new permanent cache entry.
+    IMG_MAXDIM = 4096
+
     def _serve(path, max_age=86400):
         r = send_file(str(path), mimetype="image/jpeg", conditional=True)
         r.headers["Cache-Control"] = "private, max-age=%d" % max_age
@@ -615,6 +876,13 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             abort(404)
         if not cfg.path_allowed(t["frame_path"]):
             abort(403, "frame_path outside configured image roots")
+        # The crop view serves the pre-cut crop_path file directly when it
+        # exists (imaging.Renderer.crop), and only frame_path was ever checked
+        # against the roots. A queue file naming a crop_path anywhere on disk
+        # got that file served as a JPEG.
+        cp = t.get("crop_path")
+        if cp and not cfg.path_allowed(cp):
+            abort(403, "crop_path outside configured image roots")
         return t
 
     def _query_box(t):
@@ -644,13 +912,28 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         except FileNotFoundError:
             abort(404, "source image not on disk")
 
+    def _pad(default=None):
+        """?pad= is a float that reaches the renderer and the cache key.
+
+        Unbounded it is an unbounded set of distinct renders of the same
+        picture: each one decodes the frame, writes a JPEG into the cache and
+        never expires. A few thousand requests with a different pad each time
+        is a disk-fill and a CPU burn from one signed-in reviewer."""
+        v = request.args.get("pad", type=float)
+        if v is None:
+            return default
+        if v != v or v in (float("inf"), float("-inf")):   # NaN, ±inf
+            return default
+        return max(0.0, min(20.0, v))
+
     @app.route("/img/context/<cand_id>")
     def img_context(cand_id):
         t = _task_or_404(cand_id)
         draw = request.args.get("box", "1") not in ("0", "false", "no")
         try:
-            return _serve(rend.context(t, pad_frac=request.args.get("pad", type=float),
-                                       maxdim=request.args.get("w", 1400, type=int),
+            return _serve(rend.context(t, pad_frac=_pad(),
+                                       maxdim=_int(request.args.get("w"), 1400,
+                                                   lo=16, hi=IMG_MAXDIM),
                                        draw_box=draw))
         except FileNotFoundError:
             abort(404, "source image not on disk")
@@ -664,14 +947,25 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                 abort(404, "source image not on disk")
             return _serve(t["frame_path"])
         draw = request.args.get("box", "1") not in ("0", "false", "no")
+        w = request.args.get("w", type=int)
         try:
-            return _serve(rend.frame(t, maxdim=request.args.get("w", type=int), draw_box=draw))
+            return _serve(rend.frame(t, draw_box=draw,
+                                     maxdim=None if w is None
+                                     else max(16, min(IMG_MAXDIM, w))))
         except FileNotFoundError:
             abort(404, "source image not on disk")
 
     @app.errorhandler(500)
     def _err(e):  # pragma: no cover
-        return jsonify(ok=False, error=str(e)), 500
+        """str(e) on an unhandled exception is whatever the exception said --
+        an sqlite message with a path in it, a KeyError naming an internal
+        column, a PIL error naming a file. It goes to the log, not the wire."""
+        app.logger.exception("unhandled error on %s %s", request.method, request.path)
+        if staff():
+            return jsonify(ok=False, error=str(e)), 500
+        return jsonify(ok=False,
+                       error="Something went wrong on the server. It has been "
+                             "logged."), 500
 
     if accounts is not None:
         authmod.install(app, cfg, accounts, labels=store)

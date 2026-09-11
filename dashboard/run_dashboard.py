@@ -10,6 +10,8 @@
     export           write verified parquet + YOLO layout + crop layout
     stats            print progress
     recover-journal  replay the fsynced JSONL journal into the DB
+    backup           verified copy of both databases
+    audit-passwords  which accounts fail today's password policy
     selftest         end-to-end check against a synthetic queue
 
 Completely separate from the street_dogs_mp dashboard (own DB, own port
@@ -20,6 +22,7 @@ import json
 import os
 import sqlite3
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -29,6 +32,7 @@ from catreview.db import LabelStore                         # noqa: E402
 from catreview.export import export_all                     # noqa: E402
 from catreview.queues import load_into                      # noqa: E402
 from catreview.accounts import Accounts, AccountError        # noqa: E402
+from catreview.config import DEFAULT_PORT as DEFAULT_SERVE_PORT_HINT  # noqa: E402
 
 
 def _cfg(a):
@@ -40,8 +44,63 @@ def _cfg(a):
     return cfg
 
 
+LOOPBACK = ("127.0.0.1", "::1", "localhost", "")
+ENV_ALLOW_DEV_PUBLIC = "CATDASH_DEV_SERVER_PUBLIC"
+
+
+def _check_public_bind(host):
+    """Refuse to put Werkzeug's development server on a public interface.
+
+    app.run() is the DEVELOPMENT server: one process, no request limits, no
+    slow-client protection, and its own documentation says not to serve with
+    it. Bound to 127.0.0.1 behind a reverse proxy that terminates TLS, that is
+    fine and is how this is meant to run. Bound to 0.0.0.0 it is the whole
+    internet talking to it directly, in plaintext.
+
+    Overridable, because a refusal you cannot get past is a refusal people
+    work around by editing the source.
+    """
+    if host in LOOPBACK:
+        return
+    if os.environ.get(ENV_ALLOW_DEV_PUBLIC, "").strip().lower() in ("1", "true", "yes"):
+        print("\nWARNING: serving on %s with Werkzeug's development server "
+              "because %s is set.\n" % (host, ENV_ALLOW_DEV_PUBLIC))
+        return
+    raise SystemExit(
+        "refusing to bind %s.\n"
+        "\n"
+        "  app.run() here is Werkzeug's DEVELOPMENT server. It is single\n"
+        "  process, has no request or slow-client limits, and is not meant to\n"
+        "  face the internet.\n"
+        "\n"
+        "  For a public deployment, bind loopback and put a real server in\n"
+        "  front of it:\n"
+        "\n"
+        "      waitress-serve --listen 127.0.0.1:%d --call catreview.app:create_app\n"
+        "\n"
+        "  with nginx or Caddy terminating TLS and proxying to it, and\n"
+        "\n"
+        "      CATDASH_FORCE_HTTPS=1    cookies Secure, HSTS, http redirected\n"
+        "      CATDASH_TRUSTED_PROXY=1  believe X-Forwarded-Proto/For from it\n"
+        "\n"
+        "  set in the app's environment.\n"
+        "\n"
+        "  To override anyway: %s=1"
+        % (host, DEFAULT_SERVE_PORT_HINT, ENV_ALLOW_DEV_PUBLIC))
+
+
 def cmd_serve(a):
     from catreview.app import create_app
+    # Werkzeug's request handler writes its own Server: line at the HTTP layer,
+    # underneath anything the app sets in a response header -- so the app was
+    # answering with BOTH "Server: catreview" and
+    # "Server: Werkzeug/3.1.8 Python/3.14.4", which is the pair of version
+    # numbers a scanner wants. The app-level header alone cannot suppress it,
+    # and the selftest could not see it because the test client never goes
+    # through the HTTP server.
+    from werkzeug.serving import WSGIRequestHandler
+    WSGIRequestHandler.server_version = "catreview"
+    WSGIRequestHandler.sys_version = ""
     cfg = _cfg(a)
     store = LabelStore(cfg.db_path, cfg.journal_path)
     if not a.no_import:
@@ -66,6 +125,7 @@ def cmd_serve(a):
         print("  Their pictures will answer 403. Serve them by adding the directory:")
         print("    CATDASH_IMAGE_ROOTS=%s %s serve ...\n"
               % (os.pathsep.join(sorted({r["prefix"] for r in bad})), sys.argv[0]))
+    _check_public_bind(a.host)
     print("catreview %s  schema %s" % (__version__, SCHEMA_VERSION))
     print("  db     %s" % cfg.db_path)
     print("  queues %s" % cfg.queue_dir)
@@ -172,6 +232,155 @@ def cmd_seed_admin(a):
           % (u["username"], u["role"]))
 
 
+def cmd_backup(a):
+    """A consistent, verified copy of both databases.
+
+    sqlite3's backup API, not `cp`: copying a WAL-mode database file while the
+    server is writing gives you a file whose -wal you did not take, which is a
+    torn copy that may or may not open. The backup API walks the pages under a
+    read lock and produces a standalone file.
+
+    Every copy is opened afterwards and asked for PRAGMA integrity_check. A
+    backup nobody has read back is a belief, not a backup.
+    """
+    import datetime
+    cfg = _cfg(a)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = Path(a.out or (cfg.root / "backups")) / stamp
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(dest.parent, 0o700)
+        os.chmod(dest, 0o700)
+    except OSError:
+        pass
+
+    report = {"at": stamp, "dir": str(dest), "files": []}
+    sources = [("labels.sqlite", cfg.db_path, 0o640),
+               ("accounts.sqlite", cfg.accounts_db, 0o600)]
+    failed = []
+    for name, src, mode in sources:
+        if not os.path.exists(str(src)):
+            report["files"].append({"name": name, "skipped": "not present"})
+            continue
+        out = dest / name
+        con = sqlite3.connect("file:%s?mode=ro" % src, uri=True)
+        try:
+            tgt = sqlite3.connect(str(out))
+            try:
+                con.backup(tgt)
+            finally:
+                tgt.close()
+        finally:
+            con.close()
+        os.chmod(str(out), mode)
+        # read it back: the only thing that makes this a backup
+        chk = sqlite3.connect("file:%s?mode=ro" % out, uri=True)
+        try:
+            ok = chk.execute("PRAGMA integrity_check").fetchone()[0]
+            n = None
+            try:
+                n = chk.execute("SELECT COUNT(*) FROM %s"
+                                % ("labels" if name.startswith("labels") else "users")
+                                ).fetchone()[0]
+            except sqlite3.Error:
+                pass
+        finally:
+            chk.close()
+        if ok != "ok":
+            failed.append("%s: integrity_check said %r" % (name, ok))
+        report["files"].append({"name": name, "path": str(out),
+                                "bytes": os.path.getsize(str(out)),
+                                "integrity_check": ok, "rows": n,
+                                "mode": oct(mode)})
+
+    # the journal is the replay log; it is small and it is what recover-journal
+    # reads, so it travels with the database rather than beside it
+    if cfg.journal_path and os.path.exists(str(cfg.journal_path)):
+        import shutil as _sh
+        jdst = dest / os.path.basename(str(cfg.journal_path))
+        _sh.copy2(str(cfg.journal_path), str(jdst))
+        os.chmod(str(jdst), 0o640)
+        report["files"].append({"name": jdst.name, "path": str(jdst),
+                                "bytes": os.path.getsize(str(jdst))})
+
+    report["ok"] = not failed
+    report["restore"] = (
+        "stop the server, then: cp %s/labels.sqlite %s  (and accounts.sqlite "
+        "to %s). Both are standalone files; there is no -wal to carry."
+        % (dest, cfg.db_path, cfg.accounts_db))
+    print(json.dumps(report, indent=2))
+    if failed:
+        raise SystemExit("; ".join(failed))
+    print("\nThis directory is 0700 and sits on the same disk as the original.\n"
+          "A backup that dies with the machine it is protecting is not one:\n"
+          "copy it somewhere else, and keep that copy as protected as this is.")
+
+
+def cmd_audit_passwords(a):
+    """Which accounts would fail today's password policy.
+
+    A stored hash does not say how long the password behind it is, so the only
+    honest answers are: whether the *hash* is current, and whether the password
+    is one of the guesses this policy now refuses. The second is answered the
+    only way it can be -- by deriving the candidates against that account's own
+    salt -- which is why it is a deliberate command and not something a request
+    can trigger.
+
+    Run it against your own dashboard. It reads accounts.sqlite and writes
+    nothing.
+    """
+    from catreview.accounts import (COMMON_PASSWORDS, PASSWORD_MIN,
+                                    needs_rehash, password_problem, verify_hash)
+    store = _accounts(a)
+    users = store.list_users()
+    print("%d account(s) in %s\n" % (len(users), _cfg(a).accounts_db))
+    # the guesses worth spending a scrypt derivation on, per account
+    seeds = sorted(COMMON_PASSWORDS)
+    weak_found = []
+    for u in users:
+        name = u["username"]
+        cands = list(seeds)
+        for pat in ("%s", "%s123", "%s1234", "%s2025", "%s2026", "%s!", "%s.",
+                    "%s%s"):
+            try:
+                cands.append(pat % ((name,) * pat.count("%s")))
+            except TypeError:
+                pass
+        cands += ["catreview", "streetcats", "changeme", "letmein",
+                  "catreview2026", "streetcats2026"]
+        hit = None
+        for c in cands:
+            if verify_hash(u["pw_hash"], c):
+                hit = c
+                break
+        stale = needs_rehash(u["pw_hash"])
+        algo = (u["pw_hash"] or "").split("$")[0]
+        flags = []
+        if hit:
+            flags.append("GUESSED: the password is a known-weak one")
+            weak_found.append(name)
+        if stale:
+            flags.append("hash parameters are behind current_params()")
+        if u["role"] in ("owner", "admin"):
+            flags.append("administrator: no second factor is available")
+        print("  %-20s %-7s %-9s %s" % (name, u["role"],
+                                        "active" if u["active"] else "disabled", algo))
+        for f in flags:
+            print("      ! %s" % f)
+        if not flags:
+            print("      no weakness found by this check")
+    print("""
+What this check can and cannot say:
+  * It CANNOT tell you the length of an existing password. If an account was
+    created when the minimum was 10, it may still be a 10-character password;
+    the only way to bring it under the %d-character rule is to change it.
+  * A password is re-checked against the policy only when it is next set, so
+    `run_dashboard.py passwd <name>` is what applies the new rules to an
+    existing account.""" % PASSWORD_MIN)
+    if weak_found:
+        raise SystemExit("weak password(s) found: %s" % ", ".join(weak_found))
+
+
 def cmd_selftest(a):
     from tools.selftest import run
     raise SystemExit(0 if run(root=a.root, keep=a.keep, bind_port=a.bind_port) else 1)
@@ -231,6 +440,14 @@ def main(argv=None):
     s.add_argument("--from-user", default=None,
                    help="the username in that database, if it differs")
     s.set_defaults(func=cmd_seed_admin)
+
+    s = sub.add_parser("backup", help="verified copy of both databases")
+    s.add_argument("--out", default=None, help="directory (default <ROOT>/backups)")
+    s.set_defaults(func=cmd_backup)
+
+    s = sub.add_parser("audit-passwords",
+                       help="which accounts fail today's password policy")
+    s.set_defaults(func=cmd_audit_passwords)
 
     s = sub.add_parser("selftest")
     s.add_argument("--keep", action="store_true")

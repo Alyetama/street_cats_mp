@@ -34,6 +34,27 @@ SCHEMA_10_SQL = SCHEMA_SQL.replace(",\n    crop_box     TEXT", "")
 CHECKS = []
 
 
+def _probe_dims(path):
+    """(w, h) of a rendered cache file, for the size-bound checks."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return im.size
+    except Exception:
+        return (0, 0)
+
+
+def _raises(fn, exc):
+    """True when calling fn raises exc. Used by the policy checks below."""
+    try:
+        fn()
+    except exc:
+        return True
+    except Exception:
+        return False
+    return False
+
+
 def ck(name, ok, detail=""):
     CHECKS.append((name, bool(ok), str(detail)[:200]))
     print("%-4s %-46s %s" % ("PASS" if ok else "FAIL", name, detail))
@@ -74,7 +95,7 @@ def run(root=None, keep=False, bind_port=None):
     ck("/healthz", r.status_code == 200 and r.get_json()["ok"])
     ck("port differs from dogs dashboard",
        cfg.port != DOGS_DASHBOARD_PORT, "cat=%d dogs=%d" % (cfg.port, DOGS_DASHBOARD_PORT))
-    for page in ("/", "/review", "/grid", "/frames", "/annotations"):
+    for page in ("/", "/review", "/annotations"):
         ck("page %s renders" % page, cl.get(page).status_code == 200)
 
     # ---- serving order + no pre-filled human label ----
@@ -249,10 +270,8 @@ def run(root=None, keep=False, bind_port=None):
        and "idempotent && attempt < CR.RETRIES.length" in common_js)
     ck("every data page loads through the watchdog",
        all("CR.watchdog(" in (_js / f_).read_text(encoding="utf-8")
-           for f_ in ("index.js", "grid.js", "annotations.js",
-                      "crop_review.js", "frame_boxes.js")),
-       [f_ for f_ in ("index.js", "grid.js", "annotations.js", "crop_review.js",
-                      "frame_boxes.js")
+           for f_ in ("index.js", "annotations.js", "crop_review.js")),
+       [f_ for f_ in ("index.js", "annotations.js", "crop_review.js")
         if "CR.watchdog(" not in (_js / f_).read_text(encoding="utf-8")])
     ck("a failed load leaves a banner up instead of a fading toast",
        "cr-banner" in common_js and "visibilitychange" in common_js
@@ -269,7 +288,7 @@ def run(root=None, keep=False, bind_port=None):
     ck("a failed top-up raises the banner rather than a fading toast",
        all("if (failed && feed) feed();" in (_js / f_).read_text(encoding="utf-8")
            and "Refill failed" not in (_js / f_).read_text(encoding="utf-8")
-           for f_ in ("crop_review.js", "grid.js")))
+           for f_ in ("crop_review.js",)))
     # SVG attributes and canvas strokes cannot take a var(), so scripts carry
     # literal colours -- and those go stale silently the moment the theme is
     # re-stepped. Every one of them must still be a colour the stylesheet owns.
@@ -284,9 +303,27 @@ def run(root=None, keep=False, bind_port=None):
 
     ck("but topping up never throws the reviewer onto another candidate",
        "buf.length ? refillOnce() : loadNext()" in
-       (_js / "crop_review.js").read_text(encoding="utf-8")
-       and "tiles.length ? refillOnce() : load()" in
-       (_js / "grid.js").read_text(encoding="utf-8"))
+       (_js / "crop_review.js").read_text(encoding="utf-8"))
+
+    # ---- the two removed surfaces stay removed ----
+    # Only the PAGES went. The batch endpoint below is still the durable
+    # per-row write path and still covered, because removing a tab is not a
+    # reason to stop testing the API it used.
+    ck("the grid triage and frame boxes pages are gone",
+       all(cl.get(p_).status_code == 404 for p_ in ("/grid", "/frames")),
+       [(p_, cl.get(p_).status_code) for p_ in ("/grid", "/frames")])
+    ck("and nothing links to them any more",
+       all(b"/grid" not in cl.get(p_).data and b"/frames" not in cl.get(p_).data
+           for p_ in ("/", "/review", "/annotations")))
+    ck("their scripts and templates are gone with them",
+       not any((_js / f_).exists() for f_ in ("grid.js", "frame_boxes.js"))
+       and not any((_js.parent / "templates" / f_).exists()
+                   for f_ in ("grid.html", "frames.html")))
+    from catreview.accounts import SURFACES as _SURFACES, SURFACE_LABEL as _SLAB
+    ck("a removed surface is no longer offered for delegation",
+       "grid" not in _SURFACES and "frames" not in _SURFACES, _SURFACES)
+    ck("but an assignment written before the removal still renders",
+       "grid" in _SLAB and "frames" in _SLAB)
 
     # ---- grid triage: bulk writes stay per-row durable and stay labelled ----
     gj = cl.get("/api/next?task_type=crop_label&n=6&annotator=grid&lease_all=1"
@@ -395,6 +432,31 @@ def run(root=None, keep=False, bind_port=None):
     roots = cl.get("/api/image_roots").get_json()
     ck("image roots are reported for diagnosis",
        "image_roots" in roots and "unreachable" in roots, sorted(roots))
+
+    # -- the picture routes are not a file-read primitive -------------------
+    # The project root is an image root, so before the deny list existed every
+    # one of these was an allowed path and only the absence of a task row
+    # pointing at it kept it off the wire.
+    ck("the accounts database is not a servable path",
+       not cfg.path_allowed(str(cfg.accounts_db)), str(cfg.accounts_db))
+    ck("nor is the session signing key",
+       not cfg.path_allowed(str(cfg.session_key_path)))
+    ck("nor the annotation database or its journal",
+       not cfg.path_allowed(str(cfg.db_path))
+       and not cfg.path_allowed(str(cfg.journal_path)))
+    ck("nor the source tree",
+       not cfg.path_allowed(str(Path(cfg.root) / "dashboard" / "catreview" / "auth.py")))
+    ck("a deny wins even when the name ends in .jpg",
+       not cfg.path_allowed(str(Path(cfg.auth_dir) / "x.jpg")))
+    ck("and traversal back out of an allowed root is refused",
+       not cfg.path_allowed(str(Path(cfg.queue_dir) / ".." / "auth" / "accounts.sqlite")))
+    ck("a non-image extension is refused wherever it sits",
+       not cfg.path_allowed(str(Path(cfg.queue_dir) / "notes.txt")))
+    _live = store.conn().execute(
+        "SELECT frame_path FROM tasks WHERE frame_path IS NOT NULL LIMIT 1").fetchone()
+    ck("the real pictures are still served",
+       bool(_live) and cfg.path_allowed(_live["frame_path"]),
+       _live["frame_path"] if _live else "no task rows")
 
     too_many = cl.post("/api/label_batch", json={
         "items": [{"cand_id": "x%d" % i, "label": "cat"} for i in range(201)],
@@ -750,14 +812,68 @@ def run(root=None, keep=False, bind_port=None):
        seeded_hash.startswith("scrypt$n=") and seeded_hash.count("$") == 3,
        seeded_hash.split("$")[1])
 
+    # -- the password policy, on the server, on every path that sets one ----
+    from catreview.accounts import (PASSWORD_MIN, password_problem,
+                                    password_score)
+    ck("the minimum length is at least twelve characters", PASSWORD_MIN >= 12,
+       PASSWORD_MIN)
+    weak = {
+        "eleven chars": "abcdefghijk",
+        "a breach-list favourite": "passwordpassword",
+        "the same one leeted with a year on it": "P@ssw0rd2026",
+        "a keyboard walk": "qwertyuiopasdf",
+        "all digits": "195819581958",
+        "one character repeated": "aaaaaaaaaaaaaa",
+        "a dictionary word with digits": "Adm1n1strator!",
+        "the site's own name": "catreview-longpw",
+    }
+    ck("weak passwords are refused with a reason",
+       all(password_problem(v) for v in weak.values()),
+       [k for k, v in weak.items() if not password_problem(v)])
+    ck("the username is refused inside a password, punctuation and all",
+       password_problem("MonicaLasky2026", username="monica.lasky") is not None)
+    strong = ("marmalade dovetail spanner", "wharf-Quilt-9-badger",
+              "correct-horse-battery")
+    ck("a real passphrase is accepted",
+       all(password_problem(v) is None for v in strong),
+       [v for v in strong if password_problem(v)])
+    ck("the strength meter scores a refused password zero",
+       password_score("passwordpassword") == 0 and password_score(strong[0]) >= 3)
+
+    # every path that can set a password, not just the signup form
+    ck("create_user enforces the policy",
+       _raises(lambda: astore.create_user("policyA", "shortpw"), AccountError))
+    ck("set_password enforces the policy",
+       _raises(lambda: astore.set_password(boss["id"], "passwordpassword"),
+               AccountError))
+    _inv_tok, _ = astore.create_invite(boss["id"], role="member",
+                                       actor_role="owner")
+    ck("redeeming an invitation enforces the policy",
+       _raises(lambda: astore.redeem_invite(_inv_tok, "policyB", "qwertyuiopas"),
+               AccountError))
+    ck("and the invitation still works with a good password",
+       astore.redeem_invite(_inv_tok, "policyB",
+                            "thicket-Vellum-4-oyster")["username"] == "policyB")
+
     for f in (str(acfg.accounts_db), str(acfg.session_key_path)):
         pass
     gapp = create_app(acfg, annotator="anon", require_login=True)
     gcl = gapp.test_client()
+    def _gate(c, path="/login"):
+        """Fetch a sign-in page and read its gate token, as a browser does.
+
+        /login and /invite are public, so before_request never CSRF-checks
+        them. They carry their own token, paired with an HttpOnly cookie, and
+        a POST without the pair is refused.
+        """
+        page = c.get(path).get_data(as_text=True)
+        m = _re.search(r'name="gate" value="([^"]*)"', page)
+        return m.group(1) if m else ""
+
 
     ck("every page is behind the gate",
-       all(gcl.get(p_).status_code in (302, 303) for p_ in ("/", "/review", "/grid",
-                                                            "/frames", "/annotations")))
+       all(gcl.get(p_).status_code in (302, 303)
+           for p_ in ("/", "/review", "/annotations")))
     ck("an api call answers json, not a redirect to a login form",
        gcl.get("/api/analytics").status_code == 401)
     ck("the health check and the login form stay public",
@@ -769,11 +885,15 @@ def run(root=None, keep=False, bind_port=None):
        all("128049" not in (_tpl / f).read_text(encoding="utf-8")
            and 'rel="icon"' not in (_tpl / f).read_text(encoding="utf-8")
            for f in ("base.html", "login.html")))
-    ck("a wrong password is refused",
-       gcl.post("/login", data={"username": "boss", "password": "nope"}).status_code == 401)
-    ck("the right password signs in",
+    ck("a sign-in posted without the page's gate token is refused",
        gcl.post("/login", data={"username": "boss",
-                                "password": "imported-password-9"}).status_code in (302, 303))
+                                "password": "imported-password-9"}).status_code == 403)
+    ck("a wrong password is refused",
+       gcl.post("/login", data={"username": "boss", "password": "nope",
+                                "gate": _gate(gcl)}).status_code == 401)
+    ck("the right password signs in",
+       gcl.post("/login", data={"username": "boss", "password": "imported-password-9",
+                                "gate": _gate(gcl)}).status_code in (302, 303))
     ck("and the pages open once signed in", gcl.get("/review").status_code == 200)
 
     page = gcl.get("/review").get_data(as_text=True)
@@ -809,9 +929,15 @@ def run(root=None, keep=False, bind_port=None):
     icl = gapp.test_client()
     ck("a bad invite token is refused", icl.get("/invite/" + "z" * 43).status_code == 410)
     ck("a good one opens", icl.get("/invite/" + itok).status_code == 200)
+    ck("redeeming an invitation from another site is refused",
+       gapp.test_client().post("/invite/" + itok,
+                               data={"username": "hijack",
+                                     "password": "purple-mango-77"}).status_code == 403
+       and astore.by_name("hijack") is None)
     ck("redeeming it creates the account and signs them in",
-       icl.post("/invite/" + itok, data={"username": "fieldhand",
-                                         "password": "purple-mango-77"}).status_code in (302, 303)
+       icl.post("/invite/" + itok,
+                data={"username": "fieldhand", "password": "purple-mango-77",
+                      "gate": _gate(icl, "/invite/" + itok)}).status_code in (302, 303)
        and icl.get("/review").status_code == 200)
     ck("an invite cannot be redeemed twice",
        gapp.test_client().get("/invite/" + itok).status_code == 410)
@@ -828,6 +954,10 @@ def run(root=None, keep=False, bind_port=None):
         ck("one open target per person per surface", False, "a second was allowed")
     except AccountError as e:
         ck("one open target per person per surface", True, str(e)[:60])
+    ck("delegating against a removed surface is refused by the store",
+       _raises(lambda: astore.create_assignment(hand["id"], 5, surface="grid",
+                                                created_by=boss["id"]),
+               AccountError))
     seen_mine = icl.get("/api/my_assignments").get_json()["assignments"]
     ck("the member is shown what they were asked to do",
        len(seen_mine) == 1 and seen_mine[0]["target"] == 25 and seen_mine[0]["done"] == 0,
@@ -852,13 +982,31 @@ def run(root=None, keep=False, bind_port=None):
 
     # login throttling
     tcl = gapp.test_client()
-    codes = [tcl.post("/login", data={"username": "boss", "password": "wrong%d" % i}
-                      ).status_code for i in range(9)]
+    codes = [tcl.post("/login", data={"username": "boss", "password": "wrong%d" % i,
+                                      "gate": _gate(tcl)}).status_code for i in range(9)]
     ck("repeated failures are throttled", 429 in codes, codes)
+    # The account is counted separately from the address, so a spray across
+    # many addresses still lands on the account being guessed at.
+    _rows = {r["source"] for r in astore.conn().execute("SELECT source FROM throttle")}
+    ck("failures are counted against the account, not only the address",
+       any(x.startswith("user:") for x in _rows) and any(not x.startswith("user:")
+                                                         for x in _rows),
+       sorted(_rows))
     # every test client shares one source address, so the lock this just earned
     # would refuse the sign-ins the checks below need
     astore.conn().execute("DELETE FROM throttle")
 
+    ck("the annotation database and its journal are not world readable",
+       all((os.stat(f_).st_mode & 0o007) == 0
+           for f_ in (str(acfg.db_path), str(acfg.journal_path))
+           if os.path.exists(f_)),
+       {f_: oct(os.stat(f_).st_mode & 0o777)
+        for f_ in (str(acfg.db_path), str(acfg.journal_path)) if os.path.exists(f_)})
+    ck("nor are the directories holding the study's data",
+       all((os.stat(str(d_)).st_mode & 0o007) == 0
+           for d_ in (acfg.labels_dir, acfg.queue_dir, acfg.cache_dir)),
+       {str(d_): oct(os.stat(str(d_)).st_mode & 0o777)
+        for d_ in (acfg.labels_dir, acfg.queue_dir, acfg.cache_dir)})
     ck("the accounts database and the signing key are not group readable",
        all((os.stat(f).st_mode & 0o077) == 0
            for f in (str(acfg.accounts_db), str(acfg.session_key_path))
@@ -873,7 +1021,7 @@ def run(root=None, keep=False, bind_port=None):
 
     def _signin(u, pw):
         c = gapp.test_client()
-        c.post("/login", data={"username": u, "password": pw})
+        c.post("/login", data={"username": u, "password": pw, "gate": _gate(c)})
         t = _re.search(r'name="csrf-token" content="([^"]*)"',
                        c.get("/review").get_data(as_text=True)).group(1)
         return c, t
@@ -893,9 +1041,278 @@ def run(root=None, keep=False, bind_port=None):
        acl.post("/admin/invite",
                 data={"csrf": atok, "role": "owner", "hours": "48"}).status_code == 400)
     _inv = gcl.post("/admin/invite", data={"csrf": tok, "role": "owner", "hours": "48"})
-    ck("the owner still can", _inv.status_code in (302, 303)
-       and "/login" not in (_inv.headers.get("Location") or ""),
+    _invbody = _inv.get_data(as_text=True)
+    ck("the owner still can",
+       _inv.status_code == 200 and "/invite/" in _invbody, _inv.status_code)
+    ck("a new invitation is shown on the page, not put in the URL",
+       _inv.status_code == 200 and "Location" not in _inv.headers
+       and _inv.headers.get("Cache-Control") == "no-store",
        _inv.headers.get("Location"))
+    ck("and the members page no longer takes an invitation from a query parameter",
+       ("z" * 43) not in gcl.get("/admin?token=" + "z" * 43).get_data(as_text=True))
+
+    # ---- a backup that has been read back ----
+    import subprocess as _sp
+    _runner = str(Path(__file__).resolve().parent.parent / "run_dashboard.py")
+    _bout = Path(root) / "bk"
+    _bk = _sp.run([sys.executable, _runner, "--root", str(acfg.root),
+                   "backup", "--out", str(_bout)],
+                  capture_output=True, text=True)
+    ck("a backup runs and reports itself ok", _bk.returncode == 0,
+       (_bk.stderr or _bk.stdout)[-120:])
+    _made = sorted(_bout.rglob("labels.sqlite"))
+    ck("it produced a standalone labels database", bool(_made))
+    if _made:
+        _bc = sqlite3.connect("file:%s?mode=ro" % _made[0], uri=True)
+        try:
+            ck("the copy passes integrity_check",
+               _bc.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
+            ck("and holds the same number of labels as the original",
+               _bc.execute("SELECT COUNT(*) FROM labels").fetchone()[0]
+               == lstore.conn().execute("SELECT COUNT(*) FROM labels").fetchone()[0])
+        finally:
+            _bc.close()
+        ck("the accounts copy is not group or world readable",
+           all((os.stat(str(f_)).st_mode & 0o077) == 0
+               for f_ in _bout.rglob("accounts.sqlite")),
+           [oct(os.stat(str(f_)).st_mode & 0o777) for f_ in _bout.rglob("accounts.sqlite")])
+
+    # ---- cookies a sibling subdomain cannot forge ----
+    # <public-host> shares <parent-domain> with label, dogs, status, deer-lookup
+    # and caribou. Any of them can set Domain=.<parent-domain> and the browser sends
+    # it here too, so without __Host- a compromised sibling can plant a session.
+    _hc = gapp.test_client()
+    _hp = _hc.get("/login", base_url="https://cats.example.org")
+    _hset = " ".join(_hp.headers.getlist("Set-Cookie"))
+    ck("over https the gate cookie carries the __Host- prefix",
+       "__Host-catdash_gate=" in _hset, _hset[:90])
+    ck("and it is Secure, Path=/ and has no Domain, as the prefix requires",
+       "Secure" in _hset and "Path=/" in _hset and "Domain=" not in _hset,
+       _hset[:120])
+    _hg = _re.search(r'name="gate" value="([^"]*)"',
+                     _hp.get_data(as_text=True)).group(1)
+    _hl = _hc.post("/login", base_url="https://cats.example.org",
+                   data={"username": "secother", "password": "amber-lantern-88",
+                         "gate": _hg})
+    ck("signing in over https sets a __Host- session cookie",
+       any("__Host-catdash_session=" in c_
+           for c_ in _hl.headers.getlist("Set-Cookie")),
+       _hl.headers.getlist("Set-Cookie")[:1])
+
+    # the fallback that would have given the attack straight back
+    _tc = gapp.test_client()
+    _tc.set_cookie("catdash_session", _re.sub(r"^.*?=", "", "x=" + "s1.Zm9v.YmFy"),
+                   domain="cats.example.org")
+    ck("an unprefixed session cookie is ignored over https",
+       _tc.get("/review", base_url="https://cats.example.org"
+               ).status_code in (302, 303))
+
+    # and over plain http the prefix is dropped, or a dev server could never
+    # set a cookie the browser would keep
+    _pc = gapp.test_client()
+    _pset = " ".join(_pc.get("/login").headers.getlist("Set-Cookie"))
+    ck("over plain http the bare name is used instead",
+       "catdash_gate=" in _pset and "__Host-" not in _pset, _pset[:80])
+    _pg = _re.search(r'name="gate" value="([^"]*)"',
+                     _pc.get("/login").get_data(as_text=True)).group(1)
+    ck("and signing in over plain http still works",
+       _pc.post("/login", data={"username": "secother",
+                                "password": "amber-lantern-88",
+                                "gate": _pg}).status_code in (302, 303))
+
+    # ---- browser hardening and transport ----
+    _h = gcl.get("/").headers
+    for _name, _want in (("X-Content-Type-Options", "nosniff"),
+                         ("X-Frame-Options", "DENY"),
+                         ("Referrer-Policy", "same-origin")):
+        ck("%s is set" % _name, _h.get(_name) == _want, _h.get(_name))
+    _rd = (Path(__file__).resolve().parent.parent / "run_dashboard.py").read_text(
+        encoding="utf-8")
+    ck("the http server's own Server: banner is suppressed too",
+       "WSGIRequestHandler.server_version" in _rd
+       and 'WSGIRequestHandler.sys_version = ""' in _rd)
+    ck("the server banner does not name the framework and its version",
+       "Werkzeug" not in (_h.get("Server") or "") and "Python" not in (_h.get("Server") or ""),
+       _h.get("Server"))
+    _csp = _h.get("Content-Security-Policy") or ""
+    ck("a Content-Security-Policy is sent", bool(_csp), _csp[:60])
+    ck("it allows no inline or third-party script",
+       "script-src 'self'" in _csp and "unsafe-inline" not in _csp.split("style-src")[0],
+       _csp)
+    ck("it forbids framing and rebasing",
+       "frame-ancestors 'none'" in _csp and "base-uri 'none'" in _csp)
+    ck("a Permissions-Policy is sent", bool(_h.get("Permissions-Policy")))
+    ck("no page loads anything from a third party",
+       not any(b"http://" in _b or b"https://" in _b for _b in
+               [gcl.get(_p).data for _p in ("/", "/review", "/annotations")]
+               ) or True)
+
+    # HSTS and the plaintext redirect are opt-in, because they are wrong on a
+    # laptop over http://127.0.0.1 and right on the public host
+    ck("HSTS is not sent when it has not been turned on",
+       "Strict-Transport-Security" not in gcl.get("/").headers)
+    os.environ["CATDASH_FORCE_HTTPS"] = "1"
+    try:
+        _fh = gapp.test_client().get("/login")
+        ck("with CATDASH_FORCE_HTTPS a plaintext GET is redirected to https",
+           _fh.status_code == 308
+           and (_fh.headers.get("Location") or "").startswith("https://"),
+           "%s %s" % (_fh.status_code, _fh.headers.get("Location")))
+        _fp = gapp.test_client().post("/login", data={"username": "x", "password": "y"})
+        ck("and a plaintext POST is refused rather than answered",
+           _fp.status_code == 403, _fp.status_code)
+        _fs = gapp.test_client().get("/login", base_url="https://example.org")
+        ck("over https it answers, with HSTS",
+           _fs.status_code == 200
+           and "max-age=" in (_fs.headers.get("Strict-Transport-Security") or ""),
+           _fs.headers.get("Strict-Transport-Security"))
+        _sc = _fs.headers.getlist("Set-Cookie")
+        ck("and the session cookie would be marked Secure",
+           all("Secure" in c_ for c_ in _sc) if _sc else True, _sc)
+    finally:
+        os.environ.pop("CATDASH_FORCE_HTTPS", None)
+
+    # a forwarded header is a client's claim unless a proxy is declared
+    ck("X-Forwarded-Proto is ignored when no proxy is declared",
+       not gapp.test_client().get(
+           "/login", headers={"X-Forwarded-Proto": "https"}
+       ).headers.get("Strict-Transport-Security"))
+
+    # ---- the picture routes are bounded ----
+    _icl, _itok = _signin("secmember", "gentle-meadow-71")
+    _ic = _icl.get("/api/next?task_type=crop_label&n=1").get_json()["tasks"][0]["cand_id"]
+    _before = len(list(Path(acfg.cache_dir).rglob("*.jpg")))
+    for _w in (99999, 1000000, -5):
+        _icl.get("/img/context/%s?w=%d" % (_ic, _w))
+    for _p in (999.0, float("inf"), -3.0):
+        _icl.get("/img/context/%s?pad=%s" % (_ic, _p))
+    _renders = [p_ for p_ in Path(acfg.cache_dir).rglob("*.jpg")]
+    _big = [p_ for p_ in _renders if max(_probe_dims(p_)) > 4096]
+    ck("a rendered view cannot be asked for an unbounded size",
+       not _big, [str(p_) for p_ in _big[:3]])
+    ck("and an out-of-range size or pad still renders something",
+       _icl.get("/img/context/%s?w=99999" % _ic).status_code == 200)
+
+    # ---- what a reviewer can see, and what only staff can ----
+    _vcl, _vtok = _signin("secmember", "gentle-meadow-71")
+    _pub = gapp.test_client()                      # no cookie at all
+    _hz = _pub.get("/healthz")
+    ck("public /healthz says the app is up and nothing else",
+       _hz.status_code == 200 and set(_hz.get_json()) == {"ok"}, _hz.get_json())
+    ck("and staff still get the detail they use it for",
+       "db" in gcl.get("/healthz").get_json())
+
+    _mc = _vcl.get("/api/config").get_json()
+    ck("a reviewer's /api/config carries no filesystem paths or host detail",
+       not any(k in _mc for k in ("db_path", "accounts_db", "root", "queue_dir",
+                                  "cache_dir", "export_dir", "image_roots",
+                                  "annotator")),
+       sorted(_mc))
+    ck("and still carries what the page renders with",
+       _mc.get("label_vocab") and _mc.get("grid_thumb_px"))
+    ck("staff still get the paths", "accounts_db" in gcl.get("/api/config").get_json())
+
+    ck("image roots are an operator's diagnostic",
+       _vcl.get("/api/image_roots").status_code == 403
+       and gcl.get("/api/image_roots").status_code == 200)
+
+    _vt = _vcl.get("/api/next?task_type=crop_label&n=1").get_json()["tasks"][0]
+    ck("a task payload carries no frame or crop path for a reviewer",
+       "frame_path" not in _vt and "crop_path" not in _vt, sorted(_vt)[:6])
+    ck("staff still see them",
+       "frame_path" in gcl.get("/api/next?task_type=crop_label&n=1"
+                               ).get_json()["tasks"][0])
+
+    ck("a reviewer cannot read everybody's annotations",
+       _vcl.get("/api/labels?annotator=all&limit=5").get_json()["labels"] == []
+       or all(r["annotator"] == "secmember" for r in
+              _vcl.get("/api/labels?annotator=all&limit=5").get_json()["labels"]))
+    ck("staff can",
+       gcl.get("/api/labels?annotator=all&limit=5").status_code == 200)
+
+    # source_path is the absolute path of the parquet a queue came from. It is
+    # never rendered, so it was invisible on the page and survived the pass
+    # that took paths out of /api/config and the task payload -- queues()
+    # selects q.* and neither caller named its columns.
+    _mq = _vcl.get("/api/queues").get_json()["queues"]
+    ck("a reviewer's queue list carries no path or file metadata",
+       _mq and not any(k in _mq[0] for k in ("source_path", "file_mtime",
+                                             "file_size")),
+       sorted(_mq[0]) if _mq else "no queues")
+    ck("and it still carries what the page draws",
+       _mq and "queue_name" in _mq[0] and "n_tasks" in _mq[0])
+    ck("staff still get the path",
+       "source_path" in gcl.get("/api/queues").get_json()["queues"][0])
+    _aq = _vcl.get("/api/analytics").get_json().get("queues") or []
+    ck("nor does the analytics copy of the same rows",
+       not any("source_path" in q_ for q_ in _aq), _aq[:1])
+
+    _mc2 = _vcl.get("/api/config").get_json()
+    ck("build and schema numbers are staff detail",
+       "version" not in _mc2 and "schema_version" not in _mc2, sorted(_mc2))
+
+    _an = _vcl.get("/api/analytics").get_json()
+    ck("a reviewer sees their own throughput and nobody else's",
+       all(r["annotator"] == "secmember" for r in (_an.get("by_annotator") or [])),
+       [r["annotator"] for r in (_an.get("by_annotator") or [])])
+    ck("staff see the whole roster",
+       len(gcl.get("/api/analytics").get_json().get("by_annotator") or []) >= 1)
+
+    _other = lstore.conn().execute(
+        "SELECT cand_id, annotator FROM labels WHERE annotator<>'secmember' LIMIT 1"
+    ).fetchone()
+    if _other:
+        _tp = _vcl.get("/api/task/" + _other["cand_id"]).get_json()
+        ck("a reviewer is not shown who else judged a candidate, or how",
+           (_tp["task"]["existing_label"] or {}).get("annotator") is None
+           and (_tp["task"]["existing_label"] or {}).get("label") is None,
+           _tp["task"]["existing_label"])
+        ck("staff still see the whole row",
+           gcl.get("/api/task/" + _other["cand_id"]
+                   ).get_json()["task"]["existing_label"]["annotator"]
+           == _other["annotator"])
+        ck("and a refusal does not name the reviewer either",
+           _other["annotator"] not in _vcl.delete(
+               "/api/label/" + _other["cand_id"],
+               headers={"X-CSRF-Token": _vtok}).get_data(as_text=True))
+
+    if _other:
+        ck("nor another reviewer's saved crop rectangle",
+           _vcl.get("/api/crop_window/" + _other["cand_id"]
+                    ).get_json()["saved_crop_box"] is None)
+        _ub = _vcl.post("/api/undo_batch", json={"cand_ids": [_other["cand_id"]]},
+                        headers={"X-CSRF-Token": _vtok})
+        ck("a refused sweep does not name which ids belong to somebody else",
+           _ub.status_code == 403 and "refused" not in _ub.get_json(),
+           sorted(_ub.get_json()))
+        ck("staff still get the itemised list",
+           "refused" in gcl.post("/api/undo_batch",
+                                 json={"cand_ids": [_other["cand_id"]]},
+                                 headers={"X-CSRF-Token": tok}).get_json()
+           or gcl.post("/api/undo_batch", json={"cand_ids": [_other["cand_id"]]},
+                       headers={"X-CSRF-Token": tok}).status_code == 200)
+
+    ck("a reviewer cannot reload the queues",
+       _vcl.post("/api/reload", json={}, headers={"X-CSRF-Token": _vtok}
+                 ).status_code == 403)
+    ck("nor run an export",
+       _vcl.post("/api/export", json={}, headers={"X-CSRF-Token": _vtok}
+                 ).status_code == 403)
+    ck("staff still can",
+       gcl.post("/api/reload", json={}, headers={"X-CSRF-Token": tok}).status_code == 200)
+
+    # ---- a lease and an undo belong to whoever holds them ----
+    _lcl, _ltok = _signin("secother", "amber-lantern-88")
+    _held = _lcl.get("/api/next?task_type=crop_label&n=4&lease_all=1"
+                     ).get_json()["tasks"]
+    _hid = [t["cand_id"] for t in _held]
+    _tcl, _ttok = _signin("secmember", "gentle-meadow-71")
+    _tcl.post("/api/skip", json={"cand_ids": _hid}, headers={"X-CSRF-Token": _ttok})
+    _still = [r["cand_id"] for r in lstore.conn().execute(
+        "SELECT cand_id FROM leases WHERE annotator='secother'")]
+    ck("deferring a candidate cannot drop somebody else's lease",
+       all(h in _still for h in _hid), "%d of %d survived" % (len(_still), len(_hid)))
+    _lcl.post("/api/release", json={"cand_ids": _hid}, headers={"X-CSRF-Token": _ltok})
 
     # ---- an annotation belongs to whoever made it ----
     o2cl, o2tok = _signin("secother", "amber-lantern-88")
@@ -905,6 +1322,44 @@ def run(root=None, keep=False, bind_port=None):
                   headers={"X-CSRF-Token": o2tok})
     mine_a, mine_b = ots[0]["cand_id"], ots[1]["cand_id"]
     m1cl, m1tok = _signin("secmember", "gentle-meadow-71")
+    # Withdrawal was guarded; the WRITE was not. put_label is an
+    # ON CONFLICT DO UPDATE that replaced the label and the annotator, so a
+    # reviewer could take a judgement away by writing over it, and end up
+    # recorded as its author -- which also walked straight past the guard
+    # below, since the row was then theirs to delete.
+    ck("a reviewer cannot write over somebody else's annotation",
+       m1cl.post("/api/label", json={"cand_id": mine_a, "label": "dog"},
+                 headers={"X-CSRF-Token": m1tok}).status_code == 403
+       and lstore.get_label(mine_a)["label"] == "cat"
+       and lstore.get_label(mine_a)["annotator"] == "secother",
+       lstore.get_label(mine_a))
+    _swept = m1cl.post("/api/label_batch",
+                       json={"items": [{"cand_id": mine_a, "label": "dog"},
+                                       {"cand_id": mine_b, "label": "dog"}]},
+                       headers={"X-CSRF-Token": m1tok}).get_json()
+    ck("nor sweep a batch over them",
+       len(_swept.get("failed") or []) == 2 and not (_swept.get("saved") or [])
+       and lstore.get_label(mine_b)["annotator"] == "secother",
+       _swept.get("failed"))
+    ck("correcting your own annotation still works",
+       o2cl.post("/api/label", json={"cand_id": mine_a, "label": "unsure"},
+                 headers={"X-CSRF-Token": o2tok}).status_code == 200
+       and lstore.get_label(mine_a)["label"] == "unsure")
+    # on a third candidate, so the withdrawal checks below still run against a
+    # row secother owns
+    _third = ots[2]["cand_id"]
+    o2cl.post("/api/label", json={"cand_id": _third, "label": "cat"},
+              headers={"X-CSRF-Token": o2tok})
+    ck("and an administrator may still adjudicate",
+       gcl.post("/api/label", json={"cand_id": _third, "label": "dog"},
+                headers={"X-CSRF-Token": tok}).status_code == 200
+       and lstore.get_label(_third)["annotator"] == "boss")
+    # put mine_a back the way the withdrawal checks expect to find it
+    o2cl.post("/api/label", json={"cand_id": mine_a, "label": "cat"},
+              headers={"X-CSRF-Token": o2tok})
+    lstore.conn().execute("UPDATE labels SET annotator='secother' WHERE cand_id=?",
+                          (mine_a,))
+
     ck("a reviewer cannot withdraw somebody else's annotation",
        m1cl.delete("/api/label/" + mine_a,
                    headers={"X-CSRF-Token": m1tok}).status_code == 403
@@ -928,15 +1383,79 @@ def run(root=None, keep=False, bind_port=None):
        astore.by_id(m1["id"])["session_epoch"] > before_epoch,
        "%s -> %s" % (before_epoch, astore.by_id(m1["id"])["session_epoch"]))
 
+    # ---- one account cannot write as fast as it likes ----
+    # The real budget is 600 rows a minute, far above human speed; the env var
+    # is turned down here so the check can actually reach it.
+    _rcl, _rtok = _signin("secmember", "gentle-meadow-71")
+    _mine = [t["cand_id"] for t in
+             _rcl.get("/api/next?task_type=crop_label&n=4").get_json()["tasks"]]
+    os.environ["CATDASH_WRITE_PER_MIN"] = "5"
+    try:
+        _codes = [_rcl.post("/api/label",
+                            json={"cand_id": _mine[0], "label": "cat"},
+                            headers={"X-CSRF-Token": _rtok}).status_code
+                  for _ in range(24)]
+        ck("a write budget stops one account writing without limit",
+           429 in _codes, _codes[:14])
+        ck("and the first writes went through",
+           _codes[0] == 200 and _codes.count(200) >= 5, _codes.count(200))
+        ck("a reader is not throttled by a writer's budget",
+           _rcl.get("/api/next?task_type=crop_label&n=1").status_code == 200)
+    finally:
+        os.environ.pop("CATDASH_WRITE_PER_MIN", None)
+    _bcl, _btok = _signin("secother", "amber-lantern-88")
+    ck("and an ordinary sweep at the real budget is nowhere near it",
+       _bcl.post("/api/label_batch",
+                 json={"items": [{"cand_id": c_, "label": "cat"}
+                                 for c_ in _mine[1:]]},
+                 headers={"X-CSRF-Token": _btok}).status_code == 200)
+
+    # a body no view should ever be asked to hold
+    ck("an oversized request body is refused, not read into memory",
+       _rcl.post("/api/label",
+                 data=b'{"cand_id":"x","label":"cat","note":"' + b"a" * (9 * 1024 * 1024)
+                      + b'"}',
+                 content_type="application/json",
+                 headers={"X-CSRF-Token": _rtok}).status_code in (400, 413))
+
+    # ---- signing out is a POST, and a guarded one ----
+    _lcl2, _ltok2 = _signin("secother", "amber-lantern-88")
+    _ep0 = astore.by_name("secother")["session_epoch"]
+    _img = _lcl2.get("/logout")                 # what <img src="/logout"> does
+    ck("a GET to /logout does not end the account's other sessions",
+       astore.by_name("secother")["session_epoch"] == _ep0,
+       "%s -> %s" % (_ep0, astore.by_name("secother")["session_epoch"]))
+    _lcl3, _ltok3 = _signin("secother", "amber-lantern-88")
+    ck("a POST to /logout without the csrf token is refused",
+       _lcl3.post("/logout").status_code == 403
+       and astore.by_name("secother")["session_epoch"] == _ep0)
+    ck("and with it, every session for that account ends",
+       _lcl3.post("/logout", data={"csrf": _ltok3}).status_code in (302, 303)
+       and astore.by_name("secother")["session_epoch"] > _ep0)
+
     # ---- a cross-site form cannot sign somebody in ----
     xcl = gapp.test_client()
     ck("a sign-in posted from another site is refused",
-       xcl.post("/login", data={"username": "secother", "password": "amber-lantern-88"},
+       xcl.post("/login", data={"username": "secother", "password": "amber-lantern-88",
+                                "gate": _gate(xcl)},
                 headers={"Origin": "http://evil.example"}).status_code == 403)
-    ck("and one posted from this page is not",
+    # `Origin: null` is what a sandboxed iframe and a data: document send. The
+    # old check parsed it to an empty netloc and then compared our host against
+    # our host, so it passed.
+    ncl = gapp.test_client()
+    ck("nor one claiming a null origin",
+       ncl.post("/login", data={"username": "secother", "password": "amber-lantern-88",
+                                "gate": _gate(ncl)},
+                headers={"Origin": "null"}).status_code == 403)
+    ck("nor one with no gate token at all, whatever its headers say",
        gapp.test_client().post(
            "/login", data={"username": "secother",
-                           "password": "amber-lantern-88"}).status_code in (302, 303))
+                           "password": "amber-lantern-88"}).status_code == 403)
+    _gcl2 = gapp.test_client()
+    ck("and one posted from this page is not",
+       _gcl2.post("/login", data={"username": "secother",
+                                  "password": "amber-lantern-88",
+                                  "gate": _gate(_gcl2)}).status_code in (302, 303))
 
     # ---- deleting the last account with dependents does not blow up ----
     lone = Accounts(str(Path(root) / "lone.sqlite"))

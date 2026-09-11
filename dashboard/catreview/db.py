@@ -166,14 +166,48 @@ def utcnow():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+# The annotation database and its journal are the study's data: every
+# candidate, every human verdict, and the name of the reviewer who made it.
+# This box's umask is 002, so a file created here is group-writable and
+# world-readable by default, on a machine whose directories get rsynced.
+# 0640 keeps the lab group's read access and takes away everyone else's; the
+# accounts database is stricter still (0600, in accounts.py) because a file of
+# password hashes has no legitimate second reader.
+DATA_MODE = 0o640
+DATA_DIR_MODE = 0o750
+
+
+def _secure_data(path):
+    """0640 on a data file and every sibling sqlite may have recreated.
+
+    sqlite drops -wal and -shm on last close and makes them again on the next
+    write, so their mode is not something set once.
+    """
+    for suffix in ("", "-wal", "-shm"):
+        p = str(path) + suffix
+        try:
+            if os.path.exists(p):
+                os.chmod(p, DATA_MODE)
+        except OSError:
+            pass
+
+
 class LabelStore:
     def __init__(self, db_path, journal_path=None):
         self.db_path = str(db_path)
         self.journal_path = str(journal_path) if journal_path else None
         self._local = threading.local()
         self._wlock = threading.Lock()
-        os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
+        d = os.path.dirname(self.db_path) or "."
+        os.makedirs(d, exist_ok=True)
+        try:
+            os.chmod(d, DATA_DIR_MODE)
+        except OSError:
+            pass
         self._init_schema()
+        _secure_data(self.db_path)
+        if self.journal_path:
+            _secure_data(self.journal_path)
 
     # -- connection -----------------------------------------------------
     def conn(self):
@@ -191,6 +225,7 @@ class LabelStore:
             c.execute("PRAGMA synchronous=FULL")   # fsync on every commit
             c.execute("PRAGMA foreign_keys=ON")
             self._local.conn = c
+        _secure_data(self.db_path)
         return c
 
     def close_local(self):
@@ -371,13 +406,22 @@ class LabelStore:
 
     # -- skips ----------------------------------------------------------
     def skip(self, cand_id, annotator):
-        """Defer a candidate for this annotator and drop its lease."""
+        """Defer a candidate for this annotator and drop THIS reviewer's lease.
+
+        The lease delete used to be unqualified, so deferring a candidate threw
+        away whoever's hold was on it. A reviewer could hand /api/skip a page
+        of ids they had never been served and free them out from under the
+        people holding them, which puts two reviewers on the same picture --
+        the precise thing the lease exists to prevent. Same rule as
+        release_many: you can only give back your own.
+        """
         with self._wlock:
             c = self.conn()
             c.execute("INSERT INTO skips(cand_id,annotator,skipped_at) VALUES(?,?,?) "
                       "ON CONFLICT(cand_id,annotator) DO UPDATE SET "
                       "skipped_at=excluded.skipped_at", (cand_id, annotator, time.time()))
-            c.execute("DELETE FROM leases WHERE cand_id=?", (cand_id,))
+            c.execute("DELETE FROM leases WHERE cand_id=? AND annotator=?",
+                      (cand_id, annotator))
         return {"cand_id": cand_id, "annotator": annotator}
 
     def unskip(self, annotator, cand_id=None):
@@ -722,10 +766,20 @@ class LabelStore:
             raise ValueError("crop_box has negative coordinates")
         return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
 
+    # What a single annotation may carry. Nothing validated the size of the
+    # free-text note or the length of the box list, so one POST could store a
+    # megabyte of text and a hundred thousand boxes -- and put_label writes an
+    # fsynced journal line per call, so the file grew by whatever was sent.
+    # A frame with more than this many animals in it is not a labelling task.
+    NOTE_MAX = 2000
+    BOXES_MAX = 500
+
     @staticmethod
     def validate(label, boxes, task_type):
         if label not in LABEL_VOCAB:
             raise ValueError("label %r not in vocabulary %s" % (label, list(LABEL_VOCAB)))
+        if boxes is not None and len(boxes) > LabelStore.BOXES_MAX:
+            raise ValueError("at most %d boxes on one frame" % LabelStore.BOXES_MAX)
         if task_type == "frame_boxes":
             if boxes is None:
                 raise ValueError("frame_boxes task requires a boxes list (use [] for 'no animals')")
@@ -745,6 +799,10 @@ class LabelStore:
         task = self.get_task(cand_id)
         if task is None:
             raise KeyError("unknown cand_id %r" % cand_id)
+        if note is not None:
+            note = str(note)[:self.NOTE_MAX]
+        if view_used is not None:
+            view_used = str(view_used)[:64]
         self.validate(label, boxes, task["task_type"])
         crop_box = self.validate_crop_box(crop_box, task)
         boxes_json = json.dumps(boxes, separators=(",", ":")) if boxes is not None else None
@@ -805,9 +863,13 @@ class LabelStore:
             w += " AND t.queue_name = ?"; a.append(queue)
         if task_type and task_type != "all":
             w += " AND t.task_type = ?"; a.append(task_type)
+        # `l.annotator = e.annotator` matters: the event log says this reviewer
+        # once labelled the candidate, the labels row says who owns it NOW.
+        # Without the comparison, undo walked back to a candidate an
+        # administrator had since adjudicated and deleted the adjudication.
         r = self.conn().execute(
             "SELECT e.cand_id FROM label_events e "
-            "JOIN labels l ON l.cand_id = e.cand_id "
+            "JOIN labels l ON l.cand_id = e.cand_id AND l.annotator = e.annotator "
             "JOIN tasks  t ON t.cand_id = e.cand_id "
             "WHERE e.annotator = ? AND e.action IN ('label','relabel')" + w +
             " ORDER BY e.event_id DESC LIMIT 1", a).fetchone()

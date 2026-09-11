@@ -16,11 +16,15 @@
              autocomplete="current-password" required>
       <label class="micro" for="new">new password</label>
       <input class="gateinput" id="new" name="new" type="password"
-             autocomplete="new-password" required>
+             autocomplete="new-password" required
+             data-pwmeter data-pwmeter-username="{{ user.username }}">
       <label class="micro" for="confirm">new password again</label>
       <input class="gateinput" id="confirm" name="confirm" type="password"
              autocomplete="new-password" required>
       <p class="note">Changing it signs out every other browser you are signed in on.</p>
+      <p class="note">At least 12 characters. Several unrelated words beat a short one
+        with symbols in it, and the server refuses anything that appears in a breach
+        list, contains your username, or runs along the keyboard.</p>
       <button class="btn primary" type="submit" style="align-self:flex-start">
         Change password</button>
     </form>
@@ -32,4 +36,5 @@
   </div>
 </section>
 {% endblock %}
-{% block scripts %}<script src="/static/assignments.js"></script>{% endblock %}
+{% block scripts %}<script src="/static/assignments.js"></script>
+<script src="/static/pwmeter.js"></script>{% endblock %}

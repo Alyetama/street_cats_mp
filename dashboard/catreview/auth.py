@@ -41,7 +41,26 @@ from flask import (abort, g, jsonify, make_response, redirect, render_template,
 
 from . import accounts as acct
 
+# __Host- is a prefix browsers enforce rather than a naming convention: a
+# cookie whose name starts with it is ACCEPTED only when it is Secure, Path=/
+# and carries no Domain -- which together mean only this exact host can set it.
+#
+# That matters here because <public-host> has siblings. label, dogs, status,
+# deer-lookup and caribou all sit under <parent-domain>, and cookies do not respect
+# origin the way everything else does: any of them can set a cookie for
+# Domain=.<parent-domain> and the browser will send it here too. Without the prefix,
+# a compromised sibling can plant its own valid session cookie and silently put
+# a reviewer into an account the attacker controls -- the same outcome the
+# login-CSRF gate exists to prevent, reached without a form post at all.
+#
+# The prefix is only used where it can be honoured. Over plain HTTP the cookie
+# cannot be Secure, so a prefixed name would be rejected outright and nobody
+# could sign in to a local dev server. Read and write both go through
+# cookie_name(), so the two can never disagree -- and note the fallback is NOT
+# "try the unprefixed name as well": accepting that over HTTPS would hand the
+# tossing attack straight back.
 COOKIE = "catdash_session"
+HOST_PREFIX = "__Host-"
 SESSION_VERSION = "s1"
 SIGN_LABEL = b"catreview-session-v1"
 CSRF_LABEL = b"catreview-csrf-v1"
@@ -56,9 +75,54 @@ MAX_COOKIE = 4096
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_FIELD = "csrf"
 
+# The gate's own CSRF, for the two forms that are posted by people who do not
+# have a session yet: sign-in and invitation redemption. A random nonce goes
+# in a short-lived HttpOnly cookie and its HMAC goes in the form; a page on
+# another site can make the browser post, but it can neither read the cookie
+# nor compute the MAC, so it cannot produce a matching pair.
+GATE_COOKIE = "catdash_gate"
+GATE_LABEL = b"catreview-gate-v1"
+GATE_FIELD = "gate"
+GATE_TTL = 3600
+
+# Forwarded headers are a client's claim until a proxy you control rewrote
+# them. Set CATDASH_TRUSTED_PROXY=1 only when this app is served behind a
+# reverse proxy that sets X-Forwarded-Proto and X-Forwarded-For itself, and
+# that is not reachable directly. Unset, both headers are ignored entirely.
+ENV_TRUSTED_PROXY = "CATDASH_TRUSTED_PROXY"
+# Set CATDASH_FORCE_HTTPS=1 on the public deployment: it marks the session
+# cookie Secure whatever the request looked like, sends HSTS, and redirects a
+# plaintext GET to https instead of answering it.
+ENV_FORCE_HTTPS = "CATDASH_FORCE_HTTPS"
+HSTS_MAX_AGE = 63072000          # two years, the value preload lists want
+
+# What the pages actually need. No CDN, no webfont, no inline script: the four
+# onclick="" handlers moved into static/behaviors.js so this can say
+# script-src 'self' with no 'unsafe-inline' -- a policy that allows inline
+# script allows an injected one, which is the whole attack.
+#
+# style-src keeps 'unsafe-inline' because the templates carry style="" on
+# layout elements and the chart code sets .style.width per mark. Inline style
+# is a far smaller primitive than inline script, and removing it is a
+# rewrite of the entire visual layer for a much smaller gain.
+CSP = ("default-src 'self'; "
+       "script-src 'self'; "
+       "style-src 'self' 'unsafe-inline'; "
+       "img-src 'self'; "
+       "font-src 'self'; "
+       "connect-src 'self'; "
+       "form-action 'self'; "
+       "frame-ancestors 'none'; "
+       "base-uri 'none'; "
+       "object-src 'none'")
+
 # Paths reachable without a session. Everything else needs one.
 PUBLIC_PREFIXES = ("/static/",)
-PUBLIC_PATHS = frozenset({"/login", "/logout", "/healthz", "/invite",
+# /logout is NOT public: it is a POST guarded by the CSRF gate like every
+# other state change. It used to be, and it also answered GET, so
+# <img src="https://dash/logout"> on any page on the internet ended every one
+# of the viewer's sessions -- the epoch bump is deliberately account-wide.
+PUBLIC_PATHS = frozenset({"/login", "/healthz", "/invite",
                           # empty, and the browser asks for it before signing in
                           "/favicon.ico"})
 
@@ -231,32 +295,139 @@ def csrf_ok(payload, given, key_path):
 
 
 # ── cookie ────────────────────────────────────────────────────────────────
-def over_https():
+def trusted_proxy():
+    return os.environ.get(ENV_TRUSTED_PROXY, "").strip().lower() in ("1", "true", "yes")
+
+
+def force_https():
+    return os.environ.get(ENV_FORCE_HTTPS, "").strip().lower() in ("1", "true", "yes")
+
+
+def over_https_wire():
+    """Whether this request ACTUALLY arrived over TLS.
+
+    over_https() answers "should the cookie be marked Secure", and under
+    CATDASH_FORCE_HTTPS that is always yes. The redirect needs the other
+    question, or it would never fire.
+    """
     if request.is_secure:
         return True
+    if not trusted_proxy():
+        return False
     proto = request.headers.get("X-Forwarded-Proto", "")
     return proto.split(",")[0].strip().lower() == "https"
 
 
+def over_https():
+    """Whether this request reached us over TLS.
+
+    X-Forwarded-Proto is a header the client sends unless something you
+    control overwrote it, so it is read only when CATDASH_TRUSTED_PROXY says a
+    proxy is in front. Believing it unconditionally lets a plaintext client
+    decide whether its own cookie is marked Secure.
+    """
+    if force_https():
+        return True
+    if request.is_secure:
+        return True
+    if not trusted_proxy():
+        return False
+    proto = request.headers.get("X-Forwarded-Proto", "")
+    return proto.split(",")[0].strip().lower() == "https"
+
+
+def cookie_name(base):
+    """The name this request's cookies are set and read under.
+
+    Prefixed when the cookie will actually be Secure, bare when it cannot be.
+    Deterministic per request, so the name written is the name read.
+    """
+    return (HOST_PREFIX + base) if over_https() else base
+
+
 def _set_cookie(resp, value, max_age):
-    resp.set_cookie(COOKIE, value, max_age=max_age, httponly=True,
+    resp.set_cookie(cookie_name(COOKIE), value, max_age=max_age, httponly=True,
                     samesite="Lax", secure=over_https(), path="/")
     return resp
 
 
 def _clear_cookie(resp):
-    resp.set_cookie(COOKIE, "", max_age=0, httponly=True, samesite="Lax",
-                    secure=over_https(), path="/")
+    # both names: a browser holding the pre-prefix cookie should not keep
+    # sending a dead one on every request for the next week
+    for name in (cookie_name(COOKIE), COOKIE):
+        resp.set_cookie(name, "", max_age=0, httponly=True, samesite="Lax",
+                        secure=over_https(), path="/")
     return resp
 
 
+def gate_token(nonce, key_path):
+    return _b64(_mac(GATE_LABEL, (nonce or "").encode("ascii"), key_path))
+
+
+def gate_ok(key_path):
+    """Whether this POST carries a form token matching its own gate cookie."""
+    nonce = request.cookies.get(cookie_name(GATE_COOKIE), "")
+    given = request.form.get(GATE_FIELD) or ""
+    if not nonce or not given:
+        return False
+    return hmac.compare_digest(str(given), gate_token(nonce, key_path))
+
+
+def _set_gate(resp, nonce):
+    resp.set_cookie(cookie_name(GATE_COOKIE), nonce, max_age=GATE_TTL,
+                    httponly=True, samesite="Lax", secure=over_https(), path="/")
+    return resp
+
+
+def same_origin_post():
+    """Whether this POST came from a page on this site.
+
+    The old test was `if origin:` then compare `(o.netloc or h.netloc)` against
+    our host. Two ways through it, both reachable from an attacker's page:
+
+      * `Origin: null` -- what a sandboxed iframe or a data: document sends --
+        parses to an empty netloc, so `o.netloc or h.netloc` became OUR host
+        and the comparison passed;
+      * no Origin and no Referer at all, which the branch skipped entirely.
+
+    This is now the SECOND lock rather than the only one. A header that is
+    present and wrong is refused here; a header that is absent proves nothing
+    either way, and the gate token -- which does not depend on headers at all,
+    and so cannot be stripped by a privacy extension -- is what actually
+    decides. `Origin: null` counts as present and wrong.
+    """
+    from urllib.parse import urlsplit
+    host = urlsplit(request.host_url).netloc
+    origin = request.headers.get("Origin") or ""
+    if origin:
+        if origin.lower() == "null":
+            return False
+        return urlsplit(origin).netloc == host
+    referer = request.headers.get("Referer") or ""
+    if referer:
+        return urlsplit(referer).netloc == host
+    return True
+
+
 def client_source():
-    """What login throttling counts against. The peer, not a header.
+    """What login throttling counts against.
 
     X-Forwarded-For is attacker-controlled unless a proxy you trust rewrote
     it, and counting failures against a header lets one client look like a
-    million.
+    million -- so it is read only when CATDASH_TRUSTED_PROXY is set.
+
+    The mirror of that mistake is counting the whole internet as one client:
+    behind a reverse proxy, remote_addr is the PROXY's address for every
+    visitor, so a single throttle row covers everybody. Six wrong passwords
+    from one stranger then locks every student out, and no individual
+    attacker is ever counted. Where a proxy is declared, the rightmost hop it
+    appended is the one it saw and the one worth counting.
     """
+    if trusted_proxy():
+        fwd = request.headers.get("X-Forwarded-For", "")
+        parts = [p.strip() for p in fwd.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
     return request.remote_addr or "unknown"
 
 
@@ -331,7 +502,7 @@ def install(app, cfg, store, labels=None):
         g.user = None
         g.session = None
         g.csrf = ""
-        raw = request.cookies.get(COOKIE, "")
+        raw = request.cookies.get(cookie_name(COOKIE), "")
         if raw:
             user, payload = resolve(raw, key_path, store)
             if user:
@@ -365,11 +536,40 @@ def install(app, cfg, store, labels=None):
                 abort(403)
         return None
 
+    @app.before_request
+    def _https_only():
+        """On the public deployment, a plaintext request is redirected, not
+        answered. Answering it means the password or the session cookie has
+        already crossed the wire in the clear."""
+        if not force_https() or over_https_wire():
+            return None
+        if request.method not in ("GET", "HEAD"):
+            # a redirect drops the body, so there is nothing honest to do with
+            # a plaintext POST except refuse it
+            return ("This site is HTTPS only.", 403,
+                    {"Content-Type": "text/plain; charset=utf-8"})
+        target = request.url.replace("http://", "https://", 1)
+        return redirect(target, code=308)
+
     @app.after_request
     def _headers(resp):
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("Referrer-Policy", "same-origin")
+        resp.headers.setdefault("Content-Security-Policy", CSP)
+        resp.headers.setdefault("Permissions-Policy",
+                                "geolocation=(), camera=(), microphone=(), "
+                                "payment=(), usb=(), interest-cohort=()")
+        resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        resp.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        if force_https():
+            resp.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=%d; includeSubDomains" % HSTS_MAX_AGE)
+        # "Werkzeug/3.1.8 Python/3.14.4" tells a scanner exactly which
+        # advisories to try. A reverse proxy usually rewrites it; do not
+        # depend on one being there.
+        resp.headers["Server"] = "catreview"
         if request.path in ("/login",) or request.path.startswith("/invite/"):
             resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -393,37 +593,59 @@ def install(app, cfg, store, labels=None):
             return redirect(_safe_next(request.args.get("next")))
         nxt = _safe_next(request.args.get("next") or request.form.get("next"))
         if request.method == "GET":
-            return render_template("login.html", cfg=cfg, next=nxt, error=None,
-                                   n_users=store.count())
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
+                "login.html", cfg=cfg, next=nxt, error=None, n_users=store.count(),
+                gate=gate_token(nonce, key_path))), nonce)
         # /login is public, so the CSRF gate never ran for it. Without this a
         # page anywhere could auto-submit a login form and silently put a
         # reviewer into an account the attacker controls, where their work
         # would be recorded under the attacker's name.
-        origin = request.headers.get("Origin") or request.headers.get("Referer") or ""
-        if origin:
-            from urllib.parse import urlsplit
-            o, h = urlsplit(origin), urlsplit(request.host_url)
-            if (o.netloc or h.netloc) != h.netloc:
-                return render_template(
-                    "login.html", cfg=cfg, next=nxt, n_users=store.count(),
-                    error="That sign-in did not come from this page. Try again here."), 403
-        source = client_source()
-        wait = store.locked_for(source)
-        if wait:
-            return render_template(
+        # /login is public, so the CSRF gate in before_request never ran for it.
+        # Without this a page anywhere could auto-submit a login form and
+        # silently put a reviewer into an account the attacker controls, where
+        # their work would be recorded under the attacker's name.
+        if not (gate_ok(key_path) and same_origin_post()):
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
                 "login.html", cfg=cfg, next=nxt, n_users=store.count(),
-                error="Too many attempts. Try again in %d seconds." % wait), 429
+                gate=gate_token(nonce, key_path),
+                error="That sign-in did not come from this page. Try again here."),
+                403), nonce)
+        source = client_source()
         username = (request.form.get("username") or "").strip()
         password = request.form.get("password") or ""
+        # Counted against the address AND the account. An address-only counter
+        # is both too strict and too loose behind a proxy: every visitor shares
+        # one row, so one stranger locks the class out, and a spray across many
+        # accounts is never attributed to any of them.
+        akey = acct.Accounts.account_key(username) if username else None
+        wait = store.locked_for_any(source, akey)
+        if wait:
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
+                "login.html", cfg=cfg, next=nxt, n_users=store.count(),
+                gate=gate_token(nonce, key_path),
+                error="Too many attempts. Try again in %d seconds." % wait),
+                429), nonce)
         user = store.verify_password(username, password)
         if not user:
             store.note_failure(source)
+            if akey:
+                store.note_failure(akey)
             # one message for both halves: which of the two was wrong is
             # exactly what a person guessing wants to learn
-            return render_template(
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
                 "login.html", cfg=cfg, next=nxt, n_users=store.count(),
-                error="That username and password do not match an account."), 401
+                gate=gate_token(nonce, key_path),
+                error="That username and password do not match an account."),
+                401), nonce)
+        # only this address and this account are forgiven; a successful login
+        # by one student must not reset the counter for everybody behind the
+        # same proxy address, which is what a single shared key did
         store.clear_failures(source)
+        store.clear_failures(acct.Accounts.account_key(user["username"]))
         store.note_login(user["id"])
         value, ttl = mint(user, key_path)
         return _set_cookie(make_response(redirect(nxt)), value, ttl)
@@ -439,6 +661,11 @@ def install(app, cfg, store, labels=None):
         account's other sessions too. That is the honest trade, and the button
         says so.
         """
+        if request.method == "GET":
+            # A GET is something a page elsewhere can cause with an <img> tag,
+            # so it drops this browser's cookie and nothing more. Ending the
+            # account's other sessions is the POST, behind the CSRF gate.
+            return _clear_cookie(make_response(redirect(url_for("login"))))
         if g.user:
             store.bump_session_epoch(g.user["id"])
         return _clear_cookie(make_response(redirect(url_for("login"))))
@@ -451,15 +678,24 @@ def install(app, cfg, store, labels=None):
             return render_template("invite.html", cfg=cfg, token=token, invite=None,
                                    error="That invitation has been used, revoked or "
                                          "has expired."), 410
+        def _invite_page(error=None, status=200):
+            nonce = _b64(secrets.token_bytes(16))
+            return _set_gate(make_response(render_template(
+                "invite.html", cfg=cfg, token=token, invite=inv, error=error,
+                gate=gate_token(nonce, key_path)), status), nonce)
+
         if request.method == "GET":
-            return render_template("invite.html", cfg=cfg, token=token, invite=inv,
-                                   error=None)
+            return _invite_page()
+        # /invite/<token> is public too, so the same two locks as /login: a
+        # page elsewhere must not be able to redeem somebody's invitation into
+        # an account whose password the attacker chose.
+        if not (gate_ok(key_path) and same_origin_post()):
+            return _invite_page("That did not come from this page. Try again here.", 403)
         try:
             user = store.redeem_invite(token, request.form.get("username"),
                                        request.form.get("password"))
         except acct.AccountError as e:
-            return render_template("invite.html", cfg=cfg, token=token, invite=inv,
-                                   error=str(e)), 400
+            return _invite_page(str(e), 400)
         store.note_login(user["id"])
         value, ttl = mint(user, key_path)
         return _set_cookie(make_response(redirect(url_for("index"))), value, ttl)
@@ -492,13 +728,17 @@ def install(app, cfg, store, labels=None):
         return render_template("account.html", cfg=cfg, msg=msg, err=err)
 
     # -- administration ----------------------------------------------------
-    def _admin_page(error=None, status=200):
-        return render_template(
+    def _admin_page(error=None, status=200, new_invite=None):
+        resp = make_response(render_template(
             "admin.html", cfg=cfg, users=store.list_users(),
             invites=store.list_invites(), roles=acct.ROLES,
             surfaces=acct.SURFACES, surface_label=acct.SURFACE_LABEL,
             assignments=with_progress(store.list_assignments()),
-            new_invite=request.args.get("token"), error=error), status
+            new_invite=new_invite, error=error), status)
+        if new_invite:
+            # a page with a live invitation on it is not one to keep
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @app.route("/admin", methods=["GET"])
     @require_admin
@@ -547,6 +787,14 @@ def install(app, cfg, store, labels=None):
     @app.route("/admin/invite", methods=["POST"])
     @require_admin
     def admin_invite():
+        """Mint an invitation and show its link once, on this response.
+
+        It used to redirect to /admin?token=<the invitation>, which put a live
+        credential into the URL bar, the browser history, the Referer of every
+        subsequent request from that page, and any access log in front of the
+        app. The token is rendered into the page this POST returns and is
+        never part of a request line.
+        """
         try:
             hours = float(request.form.get("hours") or 48)
             token, _ = store.create_invite(
@@ -555,7 +803,7 @@ def install(app, cfg, store, labels=None):
                 actor_role=g.user["role"])
         except (acct.AccountError, ValueError) as e:
             return _admin_page(str(e), 400)
-        return redirect(url_for("admin", token=token))
+        return _admin_page(new_invite=token)
 
     @app.route("/admin/user", methods=["POST"])
     @require_admin

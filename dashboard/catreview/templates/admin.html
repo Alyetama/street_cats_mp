@@ -12,7 +12,7 @@
   <div class="sh">invitation created</div>
   <p class="note">Send this link to the person you are inviting. <b>It is shown once</b> —
     only its hash is stored, so it cannot be read back from the database.</p>
-  <input class="gateinput" readonly onclick="this.select()"
+  <input class="gateinput" readonly data-select-on-click
          value="{{ request.url_root.rstrip('/') }}/invite/{{ new_invite }}">
 </div>
 {% endif %}
@@ -52,7 +52,7 @@
                 <input type="hidden" name="what" value="{{ act }}">
                 <button class="btn ghost" style="height:24px;padding:0 8px;font-size:11px"
                   {% if act == 'delete' %}
-                  onclick="return confirm('Delete {{ u.username }}? Their labels stay, attributed to that name.')"
+                  data-confirm="Delete {{ u.username }}? Their labels stay, attributed to that name."
                   {% endif %}>{{ lab }}</button>
               </form>
               {% endif %}
