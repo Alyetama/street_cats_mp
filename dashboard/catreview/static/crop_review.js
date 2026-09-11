@@ -138,11 +138,18 @@ function paintStrip() {
   if (caps._skip) caps._skip.querySelector('.cap-n').textContent = session.skipped || '';
 }
 
+// `lit`, not `flash`. A cap wore the class `flash` for 150ms to light up as it
+// was pressed, and CR._stackFlashes() -- which lays the toasts out -- selects
+// `.flash` and writes style.bottom on everything it finds. A cap is
+// position:relative, so the toast stacker was quietly giving a label button an
+// inline `bottom` and shifting it a whole row up, where it stayed. It only
+// started happening on every save when the undo toast began appearing inside
+// that 150ms window.
 function flashCap(l) {
   const c = caps[l];
   if (!c) return;
-  c.classList.add('flash');
-  setTimeout(() => c.classList.remove('flash'), 150);
+  c.classList.add('lit');
+  setTimeout(() => c.classList.remove('lit'), 150);
 }
 
 /* ── views ─────────────────────────────────────────────────────────────── */

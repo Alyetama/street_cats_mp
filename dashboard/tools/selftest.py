@@ -386,6 +386,24 @@ def run(root=None, keep=False, bind_port=None):
     ck("the filter lives in the URL, so a reload keeps it",
        "history.replaceState" in _cjs and "FILTER_KEYS.forEach" in _cjs)
 
+    # ---- the toast stacker positions toasts and nothing else ----
+    # A cap in the label strip wore the class `flash` for 150ms to light up as
+    # it was pressed. _stackFlashes() selects `.flash` and writes style.bottom
+    # on what it finds, and a cap is position:relative -- so pressing a label
+    # gave that one button an inline bottom and shifted it a whole row up,
+    # where it stayed. Measured in Firefox: the cat cap sat 78px above its
+    # neighbours, which is exactly --strip-h.
+    _cm0 = (_js / "common.js").read_text(encoding="utf-8")
+    _cj0 = (_js / "crop_review.js").read_text(encoding="utf-8")
+    _css0 = (_js / "catreview.css").read_text(encoding="utf-8")
+    ck("the stacker only positions elements it owns",
+       "querySelectorAll('body > .flash')" in _cm0
+       and "querySelectorAll('.flash')" not in _cm0)
+    ck("and nothing outside it wears the toast's class name",
+       "classList.add('flash')" not in _cj0 and ".cap.flash" not in _css0)
+    ck("the cap still has a press highlight under its own name",
+       "classList.add('lit')" in _cj0 and ".cap.lit{" in _css0)
+
     # ---- the undo toast ----
     # The stacking and the five-second expiry are exercised directly against
     # common.js elsewhere; these keep the contract it depends on from drifting.

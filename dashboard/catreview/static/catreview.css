@@ -423,9 +423,9 @@ dl.kv dd{
    it, and the cap reads harder from across a desk. */
 .cap-n{position:relative;font:700 19px/1 var(--sans);letter-spacing:-.02em;color:var(--c)}
 .cap.aux .cap-n{color:var(--ink-3);font-size:12px;font-family:var(--mono)}
-.cap.flash{background:var(--c);color:var(--on-acc)}
-.cap.flash .cap-name,.cap.flash .cap-n{color:var(--on-acc)}
-.cap.flash kbd{background:rgba(0,0,0,.25);border-color:rgba(0,0,0,.4);color:var(--on-acc)}
+.cap.lit{background:var(--c);color:var(--on-acc)}
+.cap.lit .cap-name,.cap.lit .cap-n{color:var(--on-acc)}
+.cap.lit kbd{background:rgba(0,0,0,.25);border-color:rgba(0,0,0,.4);color:var(--on-acc)}
 @media (prefers-reduced-motion:reduce){.cap,.cap-fill{transition:none}}
 
 .hints{

@@ -208,7 +208,11 @@ const CR = {
   // success it was contradicting
   _stackFlashes() {
     let y = 18;
-    [...document.querySelectorAll('.flash')].reverse().forEach(f => {
+    // `body > .flash`, not `.flash`: this writes style.bottom on what it
+    // finds, so it must only ever find the toasts it owns -- which are the
+    // ones appended to the body. Anything else that happens to share the
+    // class name is somebody else's element to position.
+    [...document.querySelectorAll('body > .flash')].reverse().forEach(f => {
       f.style.bottom = y + 'px';
       y += f.offsetHeight + 8;
     });
