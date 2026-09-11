@@ -371,13 +371,22 @@ class LabelStore:
 
     # -- skips ----------------------------------------------------------
     def skip(self, cand_id, annotator):
-        """Defer a candidate for this annotator and drop its lease."""
+        """Defer a candidate for this annotator and drop THIS reviewer's lease.
+
+        The lease delete used to be unqualified, so deferring a candidate threw
+        away whoever's hold was on it. A reviewer could hand /api/skip a page
+        of ids they had never been served and free them out from under the
+        people holding them, which puts two reviewers on the same picture --
+        the precise thing the lease exists to prevent. Same rule as
+        release_many: you can only give back your own.
+        """
         with self._wlock:
             c = self.conn()
             c.execute("INSERT INTO skips(cand_id,annotator,skipped_at) VALUES(?,?,?) "
                       "ON CONFLICT(cand_id,annotator) DO UPDATE SET "
                       "skipped_at=excluded.skipped_at", (cand_id, annotator, time.time()))
-            c.execute("DELETE FROM leases WHERE cand_id=?", (cand_id,))
+            c.execute("DELETE FROM leases WHERE cand_id=? AND annotator=?",
+                      (cand_id, annotator))
         return {"cand_id": cand_id, "annotator": annotator}
 
     def unskip(self, annotator, cand_id=None):
@@ -805,9 +814,13 @@ class LabelStore:
             w += " AND t.queue_name = ?"; a.append(queue)
         if task_type and task_type != "all":
             w += " AND t.task_type = ?"; a.append(task_type)
+        # `l.annotator = e.annotator` matters: the event log says this reviewer
+        # once labelled the candidate, the labels row says who owns it NOW.
+        # Without the comparison, undo walked back to a candidate an
+        # administrator had since adjudicated and deleted the adjudication.
         r = self.conn().execute(
             "SELECT e.cand_id FROM label_events e "
-            "JOIN labels l ON l.cand_id = e.cand_id "
+            "JOIN labels l ON l.cand_id = e.cand_id AND l.annotator = e.annotator "
             "JOIN tasks  t ON t.cand_id = e.cand_id "
             "WHERE e.annotator = ? AND e.action IN ('label','relabel')" + w +
             " ORDER BY e.event_id DESC LIMIT 1", a).fetchone()

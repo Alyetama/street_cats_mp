@@ -976,6 +976,19 @@ def run(root=None, keep=False, bind_port=None):
        and "/login" not in (_inv.headers.get("Location") or ""),
        _inv.headers.get("Location"))
 
+    # ---- a lease and an undo belong to whoever holds them ----
+    _lcl, _ltok = _signin("secother", "amber-lantern-88")
+    _held = _lcl.get("/api/next?task_type=crop_label&n=4&lease_all=1"
+                     ).get_json()["tasks"]
+    _hid = [t["cand_id"] for t in _held]
+    _tcl, _ttok = _signin("secmember", "gentle-meadow-71")
+    _tcl.post("/api/skip", json={"cand_ids": _hid}, headers={"X-CSRF-Token": _ttok})
+    _still = [r["cand_id"] for r in lstore.conn().execute(
+        "SELECT cand_id FROM leases WHERE annotator='secother'")]
+    ck("deferring a candidate cannot drop somebody else's lease",
+       all(h in _still for h in _hid), "%d of %d survived" % (len(_still), len(_hid)))
+    _lcl.post("/api/release", json={"cand_ids": _hid}, headers={"X-CSRF-Token": _ltok})
+
     # ---- an annotation belongs to whoever made it ----
     o2cl, o2tok = _signin("secother", "amber-lantern-88")
     ots = o2cl.get("/api/next?task_type=crop_label&n=3").get_json()["tasks"]
