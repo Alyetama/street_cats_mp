@@ -1,0 +1,51 @@
+# Cloud recipe for the cat detector (catdet_v2), run by the dog project's
+# training image (its /opt/dogdet/train.py, ultralytics 8.4.115):
+#
+#   RECIPE=/workspace/kit/recipe_cat.yaml python /opt/dogdet/train.py [key=value ...]
+#
+# It is the dog project's large-GPU baseline (recipe_cloud.yaml there) with
+# three changes:
+#   single_cls  true -> false. The dataset has two classes, 0 cat and 1 dog.
+#               A cat-only run adds `classes=0`: dog boxes are then dropped
+#               from the labels and their views become background.
+#   batch       0.8 -> 6. Measured on a 32 GB RTX 5090 in December 2026: the
+#               x-size model at 1280 holds 6 images in 24 GB, and the
+#               AutoBatch estimate picks 2. Give another number on a
+#               different card.
+#   epochs      60 -> 40, warmup 3 -> 2, close_mosaic 10 -> 5: the dataset is
+#               about a third of the dog one, so a pass is short.
+# Any key can be overridden on the command line or by a search trial.
+epochs: 40
+patience: 100
+imgsz: 1280
+batch: 6
+nbs: 64
+workers: 16
+optimizer: MuSGD
+lr0: 0.01
+lrf: 0.01
+momentum: 0.9
+weight_decay: 0.0005
+warmup_epochs: 2.0
+warmup_momentum: 0.8
+warmup_bias_lr: 0.1
+cos_lr: false
+close_mosaic: 5
+single_cls: false
+amp: true
+seed: 0
+deterministic: true
+cache: false
+box: 7.5
+cls: 0.5
+dfl: 1.5
+hsv_h: 0.015
+hsv_s: 0.7
+hsv_v: 0.4
+degrees: 0.0
+translate: 0.1
+scale: 0.5
+fliplr: 0.5
+mosaic: 1.0
+mixup: 0.0
+multi_scale: 0.0

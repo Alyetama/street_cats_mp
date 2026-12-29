@@ -23,6 +23,7 @@ so the absolute `project=` does not become a junk Comet project.
 import argparse
 import datetime
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -42,8 +43,14 @@ PARAMS = dict(
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--name", default="catdet_v1_" + datetime.date.today().strftime("%Y%m%d"))
+    ap.add_argument("--name", default=C.NAME + "_" + datetime.date.today().strftime("%Y%m%d"))
+    ap.add_argument("--run", action="store_true",
+                    help="RUN the training here instead of printing it: "
+                         "same refusals, prints PROGRESS <done> <total> epochs")
     a = ap.parse_args(argv)
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", a.name):
+        print("REFUSED: bad run name %r" % a.name)
+        return 2
     loc = C.local_config()
     py = loc["gpu_python"]
     weights = loc["coco_weights"]
@@ -68,6 +75,8 @@ def main(argv=None):
     kw = dict(data=str(data), project=str(project), name=a.name, **PARAMS)
     def lit(v):          # double-quoted literals, so the shell line stays readable
         return json.dumps(v) if isinstance(v, str) else repr(v)
+    if a.run:
+        return run(a, loc, py, weights, data, project, kw, got)
     code = ("from ultralytics import YOLO; "
             "YOLO(%s).train(%s)" % (lit(weights), ", ".join("%s=%s" % (k, lit(v))
                                                            for k, v in kw.items())))
@@ -87,6 +96,65 @@ def main(argv=None):
     print("COMET_PROJECT_NAME=catdetection \\")
     print("YOLO_CONFIG_DIR=%s \\" % shlex.quote(str(C.TRAIN_CONFIG_DIR.resolve())))
     print("%s -c %s" % (shlex.quote(py), shlex.quote(code)))
+    return 0
+
+
+def comet_key(env_file):
+    """COMET_API_KEY out of the env file, or None. Never printed or logged."""
+    try:
+        with open(env_file) as fh:
+            for ln in fh:
+                if ln.startswith("COMET_API_KEY="):
+                    return ln.split("=", 1)[1].strip().strip("'\"") or None
+    except OSError:
+        return None
+    return None
+
+
+def run(a, loc, py, weights, data, project, kw, got):
+    """Train in-process of a child interpreter (gpu_python), streaming its log.
+
+    The Comet key goes into the CHILD's environment only, read here from the
+    env file; it is never on a command line, in a systemd unit or in the log.
+    """
+    import os
+    import shutil
+    run_dir = project / a.name
+    rep_copy = project / (a.name + ".catdet_build_report.json")
+    project.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(C.DATASET_DIR / "build_report.json", rep_copy)
+    epochs = int(kw["epochs"])
+    code = (
+        "import sys\n"
+        "from ultralytics import YOLO\n"
+        "m = YOLO(%r)\n"
+        "def _ep(tr):\n"
+        "    print('PROGRESS %%d %%d epochs' %% (min(int(tr.epoch) + 1, %d), %d), flush=True)\n"
+        "m.add_callback('on_train_epoch_end', _ep)\n"
+        "m.train(**%r)\n" % (weights, epochs, epochs, kw))
+    env = dict(os.environ, COMET_PROJECT_NAME="catdetection",
+               YOLO_CONFIG_DIR=str(C.TRAIN_CONFIG_DIR.resolve()), PYTHONUNBUFFERED="1")
+    env.pop("LD_LIBRARY_PATH", None)
+    key = comet_key(loc["comet_env_file"])
+    if key:
+        env["COMET_API_KEY"] = key
+    else:
+        print("WARNING: no COMET_API_KEY in the env file; the run will not log to Comet", flush=True)
+    Path(env["YOLO_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True)
+    rep = json.load(open(C.DATASET_DIR / "build_report.json"))
+    print("[catdet] run %s on %s (build %s), ultralytics %s, %s"
+          % (a.name, C.NAME, rep.get("build_id"), got, py), flush=True)
+    print("PROGRESS 0 %d epochs" % epochs, flush=True)
+    rc = subprocess.call([py, "-c", code], cwd=str(C.MODELS_DIR.resolve()), env=env)
+    if rc:
+        print("[catdet] training failed (rc %d)" % rc, flush=True)
+        return 1
+    last = run_dir / "weights" / "last.pt"
+    if not last.exists():
+        print("[catdet] finished but %s is missing" % last, flush=True)
+        return 1
+    print("PROGRESS %d %d epochs" % (epochs, epochs), flush=True)
+    print("[catdet] done: %s" % run_dir, flush=True)
     return 0
 
 

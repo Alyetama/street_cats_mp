@@ -1,0 +1,27 @@
+# Cat detector, rung c1: short runs that each change one thing against a
+# base, on the same data and the same val. They rank choices; the decision is
+# made on the frozen tests (score_cat.py), not on val: val's score averages
+# the cat and the dog class, and a cat-only run has no dog class to average.
+#
+#   python /opt/dogdet/search.py /workspace/kit/search_c1.yaml
+#
+# A trial is {args: ultralytics overrides, env: container variables}.
+# ${NAME} is read from the environment (train.env). Order = most
+# decision-relevant first, so the rung can be cut short.
+rung: c1
+recipe: /workspace/kit/recipe_cat.yaml
+base:
+  args: {epochs: 10, patience: 100, warmup_epochs: 1.0, close_mosaic: 2}
+trials:
+  # two classes (cat, dog), stock start weights, every view
+  base: {}
+  # one class: dog boxes dropped from the labels, their views are background
+  cat_only: {args: {classes: 0}}
+  # start from the dog detector instead of the stock weights
+  init_dogdet: {env: {WEIGHTS: "${WEIGHTS_DOGDET}"}}
+  # native-resolution tiles only, no downscaled whole frames
+  tiles_only: {env: {DATA_YAML: dataset_train_tiles.yaml}}
+  # background views capped at a quarter of the list (catdet_v1 capped at a fifth)
+  bg_capped: {env: {DATA_YAML: dataset_train_bgcap.yaml}}
+  # needs the other-animals add-on unpacked over the dataset
+  data_animals: {env: {DATA_YAML: dataset_train_animals.yaml}}

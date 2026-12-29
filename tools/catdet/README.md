@@ -21,6 +21,40 @@ $mp14 tools/catdet/selftest_check.py      # 5. mutation test of the checker (40 
 $mp14 tools/catdet/train_catdet.py        # 6. PRINTS the training command; never runs it
 ```
 
+## Later versions (v2, v3, ...)
+
+`catdet_v1` is frozen: it is what `catdet_v1_20261118` was trained on, and
+`build_catdet.py` refuses to build v1 from labels that differ from the
+reservation's. To train on the labels as they are now, build a new version:
+
+```
+$mp14 tools/catdet/build_version.py --plan-only   # how many frames need the GPU screen
+$mp14 tools/catdet/build_version.py               # next free version: screen, build, check (detector + gate)
+CAT_DATASET_VERSION=2 $mp14 tools/catdet/train_catdet.py          # print the run, or
+CAT_DATASET_VERSION=2 $mp14 tools/catdet/train_catdet.py --run    # run it here
+```
+
+The dashboard starts none of these. Its Training tab and the build button on its
+Datasets tab were removed on 2026-12-27; the Datasets tab lists every set built,
+with the stages that built it (`docs/dashboard.md`, "The training sets").
+
+- Every script reads `CAT_DATASET_VERSION` (default 1) through `catdet_common.VERSION`:
+  `catdet_vN`, `catdet_test_vN`, and for N > 1 `data/hidden_cats/flagged_vN.json` +
+  `screen_raw_vN.jsonl`. v1 keeps its original file names.
+- **Same test creators.** Every version uses the v1 reservation,
+  `catdet_test_v1.json`. The reserved creators' newly labelled frames join test,
+  and new creators go to train/val.
+- **Shared cache.** `catdet_cache_v1` holds the 1280 copies, which depend only on the source frame.
+- **Hidden-cat screen reuse.** `hidden_cats.py` seeds the version's raw file with every earlier screen's
+  detections made with the same parameters (weights sha256, tiles, conf, ...). Only frames never
+  screened go to the GPU. With nothing new, the GPU environment is never started. Flags are always
+  recomputed against the current boxes.
+- **Never rebuilt.** `build_version.py` refuses a version whose directories exist. It records each
+  step's exit code in `data/detect/catdet_vN.pipeline.json`.
+- **Run names.** `train_catdet.py --run` runs the printed recipe under `gpu_python` and prints
+  `PROGRESS <done> <total> epochs`. It reads the Comet key from the env file straight into the
+  child's environment, never into argv or the log. The default name is `catdet_vN_<date>`.
+
 Machine-specific paths live in the gitignored `data/detect/catdet_local.json`:
 
 ```json
@@ -56,6 +90,16 @@ script and of `det_gate_pool`.
 | `check_catdet.py` | mp14 | the pre-training checks |
 | `selftest_check.py` | mp14 | breaks each invariant in a hard-linked temp copy and proves the check fails |
 | `train_catdet.py` | mp14 | prints the training command |
+| `build_catdet_tiles.py` | mp14 | the two-class tile dataset `catdet_tiles_v2` and the frozen tests `catdet_tests_v2`, for training on a rented GPU |
+| `selftest_tiles.py` | mp14 | the tile build's rules on made-up frames |
+| `cloud/` | this PC + rented machine | recipe, trial rung, scorer and machine scripts for the rented GPU: see `cloud/README.md` |
+| `board/` | this PC | the page that follows the rented machine: see `board/README.md` |
+
+`catdet_tiles_v2` is a different dataset from what `build_version.py` would
+call version 2: it is cut at full resolution (tiles and whole frames), holds
+a dog class beside the cat class, and uses frames with unsure or unreviewed
+boxes wherever a view can avoid them, instead of leaving the frame out. It is
+not trained on this PC.
 
 ## Decisions and rules (with the numbers of the 2026-11-18 build)
 

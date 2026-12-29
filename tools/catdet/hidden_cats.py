@@ -194,6 +194,43 @@ def plan():
     }
 
 
+# parameters that do not change what the screen detects
+_PARAMS_IGNORED = ("batch", "gpu_memory_fraction")
+
+
+def reuse_earlier(C, params, ids):
+    """{image_id: raw line} of earlier screens run with the same parameters.
+
+    An earlier store (flagged.json for v1, flagged_vK.json later) pins the
+    parameters of its raw file. Only raw lines with W/H and dets are reused;
+    an 'unreadable' line is screened again (the drive may be back).
+    """
+    want = {k: v for k, v in params.items() if k not in _PARAMS_IGNORED}
+    need = set(ids)
+    got = {}
+    for raw in C.hidden_raw_files():
+        stem = raw.stem.replace("screen_raw", "flagged")
+        store = raw.with_name(stem + ".json")
+        try:
+            doc = json.load(open(store))
+        except (OSError, ValueError):
+            continue
+        have = {k: v for k, v in (doc.get("params") or {}).items() if k not in _PARAMS_IGNORED}
+        if have != want:
+            print("not reusing %s: its screen parameters differ" % raw.name, flush=True)
+            continue
+        with open(raw) as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                    i = int(r["image_id"])
+                except (ValueError, KeyError):
+                    continue
+                if i in need and "dets" in r and "error" not in r:
+                    got[i] = line if line.endswith("\n") else line + "\n"
+    return got
+
+
 def iou(a, b):
     ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
     iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
@@ -222,9 +259,6 @@ def main(argv=None):
     if a.limit:
         ids = ids[:a.limit]
     print("plan: %s; %d frames to screen" % (json.dumps(counts), len(ids)), flush=True)
-    if a.plan_only:
-        return 0
-    C.HIDDEN_DIR.mkdir(parents=True, exist_ok=True)
     params = {"weights_file": os.path.basename(weights), "weights_sha256": wsha,
               "imgsz": C.HIDDEN_TILE, "tile": C.HIDDEN_TILE, "overlap": C.HIDDEN_OVERLAP,
               "conf": C.HIDDEN_CONF, "predict_iou": 0.6, "half": True,
@@ -233,12 +267,36 @@ def main(argv=None):
               "decode": "cv2.imread IMREAD_COLOR|IMREAD_IGNORE_ORIENTATION, native resolution",
               "hidden_rule": "detection with IoU < %.1f to every human cat box" % C.HIDDEN_IOU,
               "batch": 8, "gpu_memory_fraction": float(loc.get("gpu_memory_fraction", 0.4))}
-    jobs = C.HIDDEN_DIR / "screen_jobs.json"
-    out = C.HIDDEN_DIR / ("screen_raw.jsonl" if not a.limit else "screen_raw_limit.jsonl")
+    out = C.HIDDEN_RAW if not a.limit else C.HIDDEN_DIR / "screen_raw_limit.jsonl"
+    reused = reuse_earlier(C, params, ids) if (C.VERSION > 1 and not a.limit) else {}
+    print("reusable from earlier screens: %d of %d frames; %d to run on the GPU"
+          % (len(reused), len(ids), len(ids) - len(reused)), flush=True)
+    if a.plan_only:
+        return 0
+    C.HIDDEN_DIR.mkdir(parents=True, exist_ok=True)
+    if reused:
+        # Seed this version's raw file with the earlier detections; the worker
+        # resumes from it and screens only the frames not in it. A detection is a
+        # function of the frame and the screen's parameters, never of the labels.
+        have = set()
+        if out.exists():
+            with open(out) as fh:
+                for line in fh:
+                    try:
+                        have.add(int(json.loads(line)["image_id"]))
+                    except (ValueError, KeyError):
+                        pass
+        with open(out, "a") as fh:
+            for i in sorted(reused):
+                if i not in have:
+                    fh.write(reused[i])
+    jobs = C.HIDDEN_DIR / ("screen_jobs.json" if C.VERSION == 1 else "screen_jobs_v%d.json" % C.VERSION)
     C.write_json_atomic(jobs, {**params, "weights": weights,
                                "frames": [[str(i), frames[i]["frame_path"]] for i in ids]})
-    rc = subprocess.call([loc["gpu_python"], "-I", str(Path(__file__).resolve()),
-                          "--worker", str(jobs), str(out)])
+    rc = 0
+    if len(reused) < len(ids):          # nothing new: never wake the GPU env
+        rc = subprocess.call([loc["gpu_python"], "-I", str(Path(__file__).resolve()),
+                              "--worker", str(jobs), str(out)])
     if rc:
         raise SystemExit("GPU worker failed (%d)" % rc)
     raw = {}
@@ -280,6 +338,7 @@ def main(argv=None):
         "unreadable": unreadable, "size_disagrees_with_header": size_bad,
         "n_cat_detections": n_det, "n_flagged": len(flagged), "by_role": by_role,
         "frames": flagged, "seconds": round(time.time() - t0, 1),
+        "version": C.VERSION, "reused_from_earlier": len(reused),
         "reservation_sha256": C.sha256_file(C.RESERVATION),
     }
     if a.limit:

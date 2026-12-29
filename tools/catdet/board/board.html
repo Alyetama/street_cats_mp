@@ -1,0 +1,1773 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cat detector training board</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,650&family=Figtree:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  color-scheme: dark;
+  --page: #101318;
+  --card: #191c24;
+  --raised: #20242e;
+  --track: #2a2f3b;
+  --line: rgba(255, 255, 255, 0.07);
+  --grid: #2b303b;
+  --axis: #454b58;
+  --ink: #edebe6;
+  --ink-2: #a3a8b3;
+  --ink-3: #747a87;
+  --lamp: #f0c987;            /* interface accent: the "on" light */
+  --good: #0aac23;
+  --good-ink: #53c556;
+  --warn: #fbb315;
+  --bad: #dc3c3d;
+  --bad-ink: #f18a59;
+  --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+  --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
+  --display: "Bricolage Grotesque", "Figtree", system-ui, sans-serif;
+  --body: "Figtree", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+html { background: var(--page); }
+body {
+  margin: 0; color: var(--ink); font: 15px/1.5 var(--body);
+  background:
+    radial-gradient(900px 480px at 12% -8%, rgba(240, 201, 135, 0.07), transparent 70%),
+    radial-gradient(800px 520px at 96% 4%, rgba(51, 140, 237, 0.06), transparent 70%),
+    var(--page);
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+}
+.wrap { max-width: 1120px; margin: 0 auto; padding: 28px 20px 56px; }
+h1, h2, h3, p { margin: 0; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* header */
+.top { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.eyebrow { font-size: 12px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-3); font-weight: 600; }
+.top h1 { font: 650 30px/1.1 var(--display); letter-spacing: -0.01em; margin-top: 4px; }
+.fresh { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2);
+  padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; background: rgba(255,255,255,0.02); }
+.fresh i { width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
+.fresh.stale i { background: var(--warn); }
+.fresh.down i { background: var(--bad); }
+.fresh.off i { background: var(--ink-3); }
+.top-side { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.out { display: inline-flex; align-items: center; gap: 7px; font: 600 13px var(--body); color: var(--lamp); text-decoration: none;
+  padding: 6px 13px; border: 1px solid rgba(240, 201, 135, 0.4); border-radius: 999px; background: rgba(240, 201, 135, 0.06); }
+.out:hover { background: rgba(240, 201, 135, 0.13); border-color: rgba(240, 201, 135, 0.65); }
+.out:focus-visible { outline: 2px solid var(--lamp); outline-offset: 2px; }
+.out svg { width: 12px; height: 12px; flex: none; }
+
+/* stages */
+.stages { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 22px; }
+.stage { padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: rgba(255,255,255,0.015); min-width: 0; }
+.stage .s-top { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.stage .s-note { color: var(--ink-2); font-size: 13px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stage.is-now { border-color: rgba(240, 201, 135, 0.45); background: rgba(240, 201, 135, 0.05); }
+.stage.is-wait { color: var(--ink-3); }
+.stage.is-wait .s-note { color: var(--ink-3); }
+.mark { width: 18px; height: 18px; flex: none; }
+
+/* cards */
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 22px; margin-top: 16px; }
+.card > header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.card h2 { font: 650 19px/1.2 var(--display); }
+.card .sub { color: var(--ink-2); font-size: 14px; max-width: 70ch; }
+.empty { color: var(--ink-2); padding: 6px 0 2px; }
+
+/* now */
+.now { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 28px; align-items: center; }
+.now .who { font: 650 34px/1.05 var(--display); letter-spacing: -0.015em; margin: 6px 0 8px; }
+.now .what { color: var(--ink-2); max-width: 46ch; }
+.live { display: inline-flex; align-items: center; gap: 8px; color: var(--lamp); font-size: 12px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; }
+.live i { width: 8px; height: 8px; border-radius: 50%; background: var(--lamp); box-shadow: 0 0 0 0 rgba(240,201,135,0.6); animation: pulse 2s infinite; }
+@keyframes pulse { 70% { box-shadow: 0 0 0 9px rgba(240,201,135,0); } 100% { box-shadow: 0 0 0 0 rgba(240,201,135,0); } }
+.epoch-line { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+.epoch-line b { font: 650 22px/1 var(--display); }
+.epoch-line span { color: var(--ink-2); font-size: 14px; }
+.facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 18px; }
+.fact { min-width: 0; }
+.fact .k { color: var(--ink-3); font-size: 12.5px; }
+.fact .v { font: 650 20px/1.2 var(--display); margin-top: 2px; white-space: nowrap; }
+.fact .n { color: var(--ink-2); font-size: 12.5px; }
+
+/* epoch track: one cell per pass over the training images */
+.track { display: flex; gap: 3px; }
+.track .cell { flex: 1 1 0; height: 12px; border-radius: 3px; background: var(--track); position: relative; overflow: hidden; min-width: 4px; }
+.track.big .cell { height: 26px; border-radius: 6px; }
+.track .cell.done { background: var(--c); }
+/* more passes than cells fit: one continuous bar, a notch every ten passes */
+.track.solid { display: block; height: 12px; border-radius: 6px; background: var(--track); position: relative; overflow: hidden; }
+.track.solid.big { height: 26px; border-radius: 8px; }
+.track.solid > i { position: absolute; inset: 0 auto 0 0; width: var(--w); background: var(--c); border-radius: inherit; min-width: 3px; }
+.track.solid::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(90deg, transparent 0, transparent calc(var(--tick) - 2px), var(--notch, rgba(0,0,0,0.28)) calc(var(--tick) - 2px), var(--notch, rgba(0,0,0,0.28)) var(--tick)); }
+.track .cell.cur::before { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--w); background: var(--c); border-radius: inherit; }
+.track .cell.cur::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,0.16) 50%, transparent 70%); transform: translateX(-100%); animation: sweep 2.6s infinite; }
+@keyframes sweep { to { transform: translateX(100%); } }
+
+/* machine tiles */
+.tiles { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-top: 16px; }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; min-width: 0; }
+.tile .k { color: var(--ink-3); font-size: 12.5px; }
+.tile .v { font: 650 21px/1.2 var(--display); margin-top: 3px; white-space: nowrap; }
+.tile .v small { font: 500 13px var(--body); color: var(--ink-2); }
+.tile .n { color: var(--ink-2); font-size: 12.5px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meter { height: 4px; border-radius: 2px; background: var(--track); margin-top: 9px; overflow: hidden; }
+.meter i { display: block; height: 100%; width: var(--w); background: var(--ink-2); border-radius: 2px; }
+
+/* cost */
+.fields { display: flex; gap: 10px; flex-wrap: wrap; }
+.field { display: grid; gap: 4px; font-size: 12.5px; color: var(--ink-3); }
+.field .box { display: flex; align-items: center; gap: 5px; height: 36px; padding: 0 11px; background: var(--raised); border: 1px solid var(--line); border-radius: 10px; }
+.field .box:focus-within { border-color: rgba(240, 201, 135, 0.6); }
+.field .box.is-fixed { background: transparent; }
+.field input { width: 68px; padding: 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: 600 15px var(--body); font-variant-numeric: tabular-nums; text-align: right; -moz-appearance: textfield; appearance: textfield; }
+.field input::-webkit-outer-spin-button, .field input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.field input:disabled { color: var(--ink-2); }
+.field .u { color: var(--ink-3); font-size: 13px; white-space: nowrap; }
+.money { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.money .fact .v { font-size: 26px; }
+.fact .n.ok { color: var(--good-ink); } .fact .n.over { color: var(--bad-ink); }
+.bar { position: relative; height: 14px; border-radius: 7px; background: var(--track); margin-top: 22px; }
+.bar i { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 7px; }
+.bar .proj { width: var(--p); background: rgba(240, 201, 135, 0.3); }
+.bar .spent { width: var(--s); background: var(--lamp); }
+.bar .over { left: var(--l); width: var(--o); background: rgba(220, 60, 61, 0.7); border-radius: 0 7px 7px 0; }
+.bar .cap { left: var(--l); top: -5px; bottom: -5px; width: 2px; margin-left: -1px; background: var(--ink); border-radius: 1px; }
+.bar-key { display: flex; gap: 6px 18px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-2); margin-top: 10px; }
+.bar-key span { display: inline-flex; align-items: center; gap: 7px; }
+.bar-key i { width: 12px; height: 8px; border-radius: 2px; flex: none; }
+.phases { margin-top: 18px; }
+.phases tr.sum td { font-weight: 600; border-bottom: 0; border-top: 1px solid rgba(255, 255, 255, 0.16); }
+#cost td.dim { color: var(--ink-3); }
+#cost td:not(:first-child) { white-space: nowrap; }
+#cost td small { color: var(--ink-3); font-size: 12.5px; font-weight: 400; }
+
+/* trials */
+.rows { display: grid; gap: 2px; }
+.row { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(0, 1.5fr) repeat(4, minmax(64px, 0.62fr)); gap: 16px; align-items: center; padding: 14px 10px; border-radius: 12px; }
+.row + .row { border-top: 1px solid var(--line); border-radius: 0; }
+.row.head { padding: 0 10px 8px; color: var(--ink-3); font-size: 12.5px; align-items: end; }
+.row.head .r { text-align: right; }
+.row.is-running { background: rgba(240, 201, 135, 0.045); border-radius: 12px; border-top-color: transparent; }
+.row.is-running + .row { border-top-color: transparent; }
+.name { display: flex; gap: 12px; min-width: 0; }
+.key { width: 18px; height: 3px; border-radius: 2px; background: var(--c); flex: none; margin-top: 10px; }
+.name b { font-weight: 600; display: block; }
+.name span { color: var(--ink-2); font-size: 13px; display: block; }
+.chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); margin-bottom: 7px; }
+.chip .mark { width: 14px; height: 14px; }
+.val { text-align: right; }
+.val b { font: 650 18px/1.2 var(--display); display: block; }
+.val span { font-size: 12.5px; color: var(--ink-3); display: block; white-space: nowrap; }
+.val span span { display: inline; }
+.val .up { color: var(--good-ink); } .val .dn { color: var(--bad-ink); }
+.val.dim b { color: var(--ink-3); font-weight: 500; }
+.note { color: var(--ink-3); font-size: 13px; margin-top: 12px; }
+
+/* chart */
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.tabs button { font: 500 13.5px var(--body); color: var(--ink-2); background: transparent; border: 1px solid var(--line); border-radius: 999px; padding: 6px 13px; cursor: pointer; }
+.tabs button:hover { color: var(--ink); }
+.tabs button[aria-pressed="true"] { background: var(--raised); color: var(--ink); border-color: rgba(255,255,255,0.16); }
+button:focus-visible, .plot:focus-visible, summary:focus-visible { outline: 2px solid var(--lamp); outline-offset: 2px; }
+.legend { display: flex; gap: 18px; flex-wrap: wrap; color: var(--ink-2); font-size: 13px; margin: 4px 0 6px; }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.legend i { width: 16px; height: 2px; border-radius: 1px; background: var(--c); }
+.plot { position: relative; outline: none; border-radius: 8px; }
+.plot svg { display: block; width: 100%; height: auto; overflow: visible; }
+.plot text { font: 12px var(--body); fill: var(--ink-2); }
+.plot .endv { fill: var(--ink); font-weight: 600; font-size: 12.5px; paint-order: stroke; stroke: var(--card); stroke-width: 5px; stroke-linejoin: round; }
+.tip { position: absolute; pointer-events: none; background: #262b36; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 9px 12px; font-size: 13px; min-width: 150px; box-shadow: 0 10px 30px rgba(0,0,0,0.4); z-index: 3; }
+.tip .t { color: var(--ink-2); font-size: 12px; margin-bottom: 5px; }
+.tip .l { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.tip .l i { width: 12px; height: 2px; background: var(--c); border-radius: 1px; flex: none; }
+.tip .l b { font-weight: 600; min-width: 46px; }
+.tip .l span { color: var(--ink-2); }
+details { margin-top: 12px; color: var(--ink-2); font-size: 13.5px; }
+summary { cursor: pointer; width: fit-content; border-radius: 6px; }
+table { border-collapse: collapse; margin-top: 10px; width: 100%; }
+th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--ink-3); font-weight: 500; font-size: 12.5px; }
+td { color: var(--ink); }
+.scroll { overflow-x: auto; }
+
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.two .card { margin-top: 16px; min-width: 0; }
+td:first-child { min-width: 130px; }
+.cmp th small, .cmp td small { display: block; color: var(--ink-3); font-size: 12px; font-weight: 400; }
+.cmp th { vertical-align: bottom; color: var(--ink-2); }
+.cmp td { color: var(--ink-2); vertical-align: top; }
+.cmp td:first-child, .cmp td.best { color: var(--ink); }
+.cmp td.best { font-weight: 650; }
+.cmp td:not(:first-child) { white-space: nowrap; }
+.cmp td:not(:first-child) small { white-space: normal; }   /* the detail line may wrap, so five columns fit the card */
+.cmp th:not(:first-child) { min-width: 84px; }
+#tests details { margin-top: 14px; }
+dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 28px; margin: 0; }
+dt { font-weight: 600; }
+dd { margin: 2px 0 0; color: var(--ink-2); font-size: 14px; }
+.problem { margin-top: 16px; padding: 12px 16px; border-radius: 12px; border: 1px solid rgba(251,179,21,0.35); background: rgba(251,179,21,0.06); color: var(--ink); font-size: 14px; display: flex; gap: 10px; align-items: center; }
+footer { color: var(--ink-3); font-size: 12.5px; margin-top: 22px; }
+
+/* views: one tab per training */
+.views { display: flex; gap: 2px; margin-top: 20px; border-bottom: 1px solid var(--line); }
+.views a { display: inline-flex; align-items: center; gap: 8px; padding: 9px 16px 10px; margin-bottom: -1px; color: var(--ink-2); text-decoration: none;
+  font: 600 15px var(--body); border-bottom: 2px solid transparent; border-radius: 8px 8px 0 0; }
+.views a:hover { color: var(--ink); background: rgba(255, 255, 255, 0.025); }
+.views a[aria-current] { color: var(--ink); border-bottom-color: var(--lamp); }
+.views a:focus-visible { outline: 2px solid var(--lamp); outline-offset: -2px; }
+.views a i { width: 7px; height: 7px; border-radius: 50%; background: var(--lamp); }
+
+/* cat gate */
+.gate-now { margin-top: 22px; }
+.gt { margin-top: 0; }
+.gt th { vertical-align: bottom; white-space: nowrap; }
+.gt th.grp { text-align: center; color: var(--ink-2); padding-bottom: 9px; }
+.gt th.split, .gt td.split { border-left: 1px solid var(--line); }
+.gt th.lone { white-space: normal; width: 104px; min-width: 104px; color: var(--ink-2); line-height: 1.35; }
+.gt th small { display: block; color: var(--ink-3); font-size: 12px; font-weight: 400; }
+.gt td { padding: 12px 10px; vertical-align: top; }
+.gt td.nm b { font-weight: 600; display: block; }
+.gt td.nm span { color: var(--ink-2); font-size: 13px; display: block; max-width: 46ch; }
+.gt th.prog, .gt td.prog { text-align: left; min-width: 150px; }
+.gt td.prog .chip { margin-bottom: 6px; white-space: nowrap; }
+.gt td.prog .track { max-width: 116px; }
+.gt td.prog .track .cell { height: 6px; }
+.gt td.prog small { display: block; margin-top: 6px; color: var(--ink-3); font-size: 12px; white-space: nowrap; }
+.gt td.v { white-space: nowrap; }
+.gt td.v b { font: 650 17px/1.3 var(--display); display: block; }
+.gt td.v span { font-size: 12.5px; display: block; }
+.gt td.v.dim b { color: var(--ink-3); font-weight: 500; }
+.gt tr.ref td.v b { color: var(--ink-2); }
+.better { color: var(--good-ink); }
+.worse { color: var(--bad-ink); }
+.gt tr.group td { padding: 22px 10px 7px; color: var(--ink-2); font-size: 13px; text-align: left; }
+.gt tbody:first-of-type tr.group td { padding-top: 10px; }
+.gt tr.group td b { color: var(--ink); font: 650 15px var(--display); margin-right: 10px; }
+.gt tr.pick { cursor: pointer; }
+.gt tr.pick:hover td { background: rgba(255, 255, 255, 0.025); }
+.gt tr.is-sel td, .gt tr.is-sel:hover td { background: rgba(240, 201, 135, 0.055); }
+.gt tr.is-sel td:first-child { box-shadow: inset 3px 0 0 var(--lamp); }
+.gt tr.pick:focus-visible { outline: 2px solid var(--lamp); outline-offset: -2px; }
+.minis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px; }
+.mini h3 { font: 600 14.5px var(--body); }
+.mini p { color: var(--ink-3); font-size: 12.5px; margin: 2px 0 10px; }
+.failed-line { color: var(--bad-ink); font-size: 14px; margin-bottom: 14px; overflow-wrap: anywhere; }
+.setsay { color: var(--ink-2); font-size: 14px; margin: 14px 0 0; max-width: 80ch; }
+.cmp td.apart { color: var(--ink-3); }
+.sbar { position: relative; height: 8px; border-radius: 4px; background: var(--track); min-width: 140px; margin-top: 7px; }
+.sbar i { position: absolute; top: 0; bottom: 0; left: 0; width: var(--w); border-radius: 4px; background: var(--ink-2); }
+.sbar u { position: absolute; top: -4px; bottom: -4px; left: var(--l); width: 2px; margin-left: -1px; background: var(--ink); border-radius: 1px; }
+#gate-speed td { vertical-align: middle; }
+#gate-speed td.sb { width: 34%; }
+#gate-speed th.l, #gate-speed td.l { text-align: left; }
+.prep { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 36px; }
+.prep h3 { font: 600 15px var(--body); }
+.prep h3 small { color: var(--ink-3); font-weight: 400; font-size: 12.5px; margin-left: 8px; }
+.prep td small { display: block; color: var(--ink-3); font-size: 12px; }
+.prep td { vertical-align: top; }
+.prep table + h3, .prep .facts + h3 { margin-top: 22px; }
+.prep .facts { margin: 12px 0 4px; }
+.lines { display: grid; gap: 5px; color: var(--ink-2); font-size: 13.5px; }
+.lines b { color: var(--ink); font-weight: 600; }
+.log { margin: 8px 0 0; padding: 0; list-style: none; color: var(--ink-3); font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.log + .log { margin-top: 12px; }
+#gate-trials .gt { min-width: 960px; }
+#gate-trials .gt td.nm { min-width: 220px; }
+#gate-tests table { min-width: 540px; }
+#gate-speed table { min-width: 560px; }
+
+@media (max-width: 900px) {
+  .now { grid-template-columns: 1fr; gap: 20px; }
+  .tiles { grid-template-columns: repeat(2, 1fr); }
+  .money { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; }
+  .money .fact .v { font-size: 22px; }
+  #cost td small { display: block; }
+  #cost td:first-child { min-width: 88px; }
+  #cost td.dim { white-space: normal; }
+  #cost th, #cost td { padding-left: 5px; padding-right: 5px; font-size: 13.5px; }
+  .stages { grid-template-columns: repeat(2, 1fr); }
+  .two { grid-template-columns: 1fr; }
+  .row { grid-template-columns: 1fr 1fr; }
+  .row.head { display: none; }
+  .row .name, .row .prog { grid-column: 1 / -1; }
+  .val { text-align: left; }
+  .val::before { content: attr(data-k); display: block; font-size: 12px; color: var(--ink-3); }
+  dl { grid-template-columns: 1fr; }
+  .minis { grid-template-columns: 1fr; }
+  .prep { grid-template-columns: 1fr; gap: 26px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live i, .track .cell.cur::after { animation: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<script id="board-data" type="application/json">__BOARD_DATA__</script>
+<script>
+(function () {
+'use strict';
+var DATA = JSON.parse(document.getElementById('board-data').textContent);
+var SERIES = ['--s1', '--s2', '--s3', '--s4', '--s5', '--s6', '--s7', '--s8'];
+var METRICS = [
+  { k: 'm50', name: 'Overall score', tech: 'mAP50',
+    say: 'One number for finding cats and dogs without raising false alarms, averaged over the two. 100% is perfect.' },
+  { k: 'r', name: 'Animals found', tech: 'recall',
+    say: 'Of the labelled cats and dogs in the check images, the share the model found.' },
+  { k: 'p', name: 'Detections that are right', tech: 'precision',
+    say: 'Of everything the model marked, the share that really was that animal.' },
+  { k: 'm95', name: 'Strict score', tech: 'mAP50-95',
+    say: 'Like the overall score, but the box must also fit the animal tightly.' }
+];
+var state = { metric: 'm50', conf: 'conf0.50', saving: 0, saveNote: null,
+  view: null, gsel: null, gset: null };          // which tab was drawn last; the gate tab's chosen trial and test
+var SET = DATA.settings || {};
+if (location.protocol === 'file:') {             // no board to save to: this browser remembers
+  try { var mine = JSON.parse(localStorage.getItem('board.settings') || '{}'), k0; for (k0 in mine) SET[k0] = mine[k0]; } catch (e) {}
+}
+function setting(k) { var v = SET[k]; return typeof v === 'number' && isFinite(v) ? v : null; }
+function usd(v) { return v == null || !isFinite(v) ? '–' : '$' + v.toFixed(2); }
+function hours(sec) { return sec == null || !isFinite(sec) ? '–' : (sec / 3600).toFixed(sec < 36000 ? 1 : 0) + ' h'; }
+try { state.metric = localStorage.getItem('board.metric') || 'm50'; } catch (e) {}
+
+/* ---------- small helpers ---------- */
+function h(tag, attrs) {
+  var el = document.createElement(tag), i, k;
+  if (attrs) for (k in attrs) {
+    if (attrs[k] == null || attrs[k] === false) continue;
+    if (k === 'class') el.className = attrs[k];
+    else if (k === 'style') el.style.cssText = attrs[k];
+    else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), attrs[k]);
+    else el.setAttribute(k, attrs[k]);
+  }
+  for (i = 2; i < arguments.length; i++) add(el, arguments[i]);
+  return el;
+}
+function add(el, c) {
+  if (c == null || c === false) return;
+  if (Array.isArray(c)) { c.forEach(function (x) { add(el, x); }); return; }
+  el.appendChild(typeof c === 'object' ? c : document.createTextNode(String(c)));
+}
+var NS = 'http://www.w3.org/2000/svg';
+function s(tag, attrs) {
+  var el = document.createElementNS(NS, tag), k, i;
+  for (k in attrs) if (attrs[k] != null) el.setAttribute(k, attrs[k]);
+  for (i = 2; i < arguments.length; i++) if (arguments[i] != null)
+    el.appendChild(typeof arguments[i] === 'object' ? arguments[i] : document.createTextNode(String(arguments[i])));
+  return el;
+}
+function pct(v, d) { return v == null ? '–' : (v * 100).toFixed(d == null ? 1 : d) + '%'; }
+function dur(sec) {
+  if (sec == null || !isFinite(sec)) return '–';
+  sec = Math.max(0, Math.round(sec));
+  var hh = Math.floor(sec / 3600), mm = Math.round((sec % 3600) / 60);
+  if (mm === 60) { hh += 1; mm = 0; }
+  if (hh >= 1) return hh + ' h ' + (mm < 10 ? '0' : '') + mm + ' min';
+  return Math.max(1, mm) + ' min';
+}
+function ago(sec) {
+  if (sec < 90) return Math.max(0, Math.round(sec)) + ' s ago';
+  if (sec < 5400) return Math.round(sec / 60) + ' min ago';
+  return (sec / 3600).toFixed(1) + ' h ago';
+}
+function clock(ms) {
+  var d = new Date(ms), now = new Date();
+  var t = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  var days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) -
+                         new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
+  var day = days === 0 ? '' : days === 1 ? 'tomorrow' : days === -1 ? 'yesterday'
+    : Math.abs(days) < 7 ? d.toLocaleDateString([], { weekday: 'long' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return { t: t, day: day, s: (day ? day + ' ' : '') + t };
+}
+function left(sec, ms) {                         // "tomorrow · 7 h 12 min left"
+  if (sec == null) return 'measuring';
+  var c = clock(ms != null ? ms : Date.now() + sec * 1000);
+  return (c.day ? c.day + ' · ' : '') + dur(sec) + ' left';
+}
+function mark(kind) {
+  var svg = s('svg', { viewBox: '0 0 18 18', class: 'mark', 'aria-hidden': 'true' });
+  if (kind === 'done') {
+    svg.appendChild(s('circle', { cx: 9, cy: 9, r: 8, fill: 'var(--good)' }));
+    svg.appendChild(s('path', { d: 'M5.2 9.3l2.5 2.5 5-5.4', fill: 'none', stroke: '#fff', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+  } else if (kind === 'running') {
+    svg.appendChild(s('circle', { cx: 9, cy: 9, r: 7, fill: 'none', stroke: 'var(--lamp)', 'stroke-width': 2 }));
+    svg.appendChild(s('circle', { cx: 9, cy: 9, r: 3.2, fill: 'var(--lamp)' }));
+  } else if (kind === 'failed') {
+    svg.appendChild(s('circle', { cx: 9, cy: 9, r: 8, fill: 'var(--bad)' }));
+    svg.appendChild(s('path', { d: 'M6 6l6 6M12 6l-6 6', stroke: '#fff', 'stroke-width': 1.8, 'stroke-linecap': 'round' }));
+  } else if (kind === 'stopped') {
+    svg.appendChild(s('circle', { cx: 9, cy: 9, r: 7, fill: 'none', stroke: 'var(--warn)', 'stroke-width': 2 }));
+    svg.appendChild(s('path', { d: 'M7 6.2v5.6M11 6.2v5.6', stroke: 'var(--warn)', 'stroke-width': 1.8, 'stroke-linecap': 'round' }));
+  } else {
+    svg.appendChild(s('circle', { cx: 9, cy: 9, r: 7, fill: 'none', stroke: 'var(--ink-3)', 'stroke-width': 1.6, 'stroke-dasharray': '2.6 3' }));
+  }
+  return svg;
+}
+var STATUS = { done: 'Finished', running: 'Running', queued: 'Waiting its turn', failed: 'Failed', stopped: 'Stopped early' };
+
+/* ---------- what the numbers say ---------- */
+function best(run, key) {
+  var b = null;
+  (run.rows || []).forEach(function (r) { if (r[key] != null && (b == null || r[key] > b[key])) b = r; });
+  return b;
+}
+function bestRow(run) { return best(run, 'm50'); }
+function epochSeconds(run) {                    // one pass, checking included
+  var rows = run.rows || [], d = [], i;
+  for (i = 0; i < rows.length; i++) if (rows[i].t != null) d.push(rows[i].t - (i ? rows[i - 1].t : 0));
+  if (d.length) { d.sort(function (a, b) { return a - b; }); return d[Math.floor(d.length / 2)]; }
+  var l = run.live;
+  if (l && l.elapsed != null && l.left != null) return (l.elapsed + l.left) * 1.06;
+  return null;
+}
+function plan(runs) {
+  // seconds left per run; waiting runs borrow the pace of one that has run
+  var ref = null, refN = null;
+  runs.forEach(function (r) { var e = epochSeconds(r); if (e && !ref) { ref = e / (r.speed || 1); refN = r.train_n ? r.train_n / (r.speed || 1) : null; } });
+  var t = DATA.collected_at ? (Date.now() / 1000 - DATA.collected_at) : 0, at = 0, out = {};
+  runs.forEach(function (r) {
+    var left = 0, e = epochSeconds(r) || (ref ? ref * (r.speed || 1) : null);
+    if (r.status === 'running') {
+      var l = r.live || {}, done = (r.rows || []).length;
+      var cur = l.phase === 'val' ? (l.val_left || 30) : ((l.left != null ? l.left : e || 0) + (e ? e * 0.06 : 0));
+      left = e == null ? null : Math.max(0, cur - t) + Math.max(0, r.epochs - done - 1) * e;
+    } else if (r.status === 'queued') {
+      left = e == null ? null : e * r.epochs;
+    }
+    if (left == null) { at = null; } else if (at != null) { at += left; }
+    out[r.name] = { left: left, endsAt: (at == null || r.status === 'done' || r.status === 'failed' || r.status === 'stopped') ? null : Date.now() + at * 1000, epoch: e };
+  });
+  out._all = at;
+  out._ref = ref; out._refN = refN;                // pace of one pass, and over how many views
+  return out;
+}
+var TRACK_CELLS = 40;   // cells of 4px and 3px gaps fit the narrowest card up to here
+function solidTrack(el, n, done, w, running) {
+  // one bar instead of n cells: 100 cells of 4px and their gaps are wider than the card
+  var f = n ? Math.max(0, Math.min(1, (done + (running ? Math.max(0, Math.min(100, w)) / 100 : 0)) / n)) : 0;
+  el.className += ' solid';
+  el.style.setProperty('--w', (100 * f).toFixed(2) + '%');
+  el.style.setProperty('--tick', (100 * 10 / n).toFixed(4) + '%');
+  el.title = done + ' of ' + n + ' passes finished' + (running ? ', pass ' + Math.min(done + 1, n) + ' in progress' : '');
+  el.appendChild(h('i'));
+  return el;
+}
+function track(run, big) {
+  var n = run.epochs || 0, done = (run.rows || []).length, el = h('div', { class: 'track' + (big ? ' big' : ''), role: 'img' }), i;
+  var l = run.live || {}, w = run.status === 'running' ? (l.phase === 'val' ? 100 : (l.pct || 0)) : 0;
+  el.setAttribute('aria-label', done + ' of ' + n + ' passes finished');
+  if (n > TRACK_CELLS) return solidTrack(el, n, Math.min(done, n), w, run.status === 'running');
+  for (i = 1; i <= n; i++) {
+    var c = h('div', { class: 'cell' + (i <= done ? ' done' : (i === done + 1 && run.status === 'running' ? ' cur' : '')) });
+    if (i === done + 1 && run.status === 'running') c.style.setProperty('--w', Math.max(3, w) + '%');
+    var row = (run.rows || [])[i - 1];
+    c.title = 'Pass ' + i + (row ? ': overall ' + pct(row.m50) + ', animals found ' + pct(row.r) : (i === done + 1 && run.status === 'running' ? ': in progress' : ''));
+    el.appendChild(c);
+  }
+  return el;
+}
+
+/* ---------- sections ---------- */
+function header() {
+  if (view() === 'gate') return gateHeader();
+  var age = DATA.collected_at ? Date.now() / 1000 - DATA.collected_at : null;
+  var every = DATA.every || 60, cls = 'fresh', txt;
+  if (DATA.offline) { cls += ' off'; txt = 'Machine destroyed · results are final'; }
+  else if (age == null) { cls += ' down'; txt = 'No contact with the machine yet'; }
+  else if (age > every * 4) { cls += DATA.problem ? ' down' : ' stale'; txt = 'Last heard from the machine ' + ago(age); }
+  else txt = 'Updated ' + ago(age);
+  return h('div', { class: 'top' },
+    h('div', null, h('div', { class: 'eyebrow' }, 'Street cats · detector, version 2'), h('h1', null, 'Training board')),
+    h('div', { class: 'top-side' },
+      h('div', { class: cls, id: 'fresh' }, h('i'), h('span', null, txt)),
+      outLink()));
+}
+function outLink() {
+  var a = h('a', { class: 'out', href: 'https://cloud.vast.ai/instances/', target: '_blank', rel: 'noopener noreferrer',
+    title: 'Opens vast.ai in a new tab. Stop or destroy the machine there.' }, 'Open vast.ai instances');
+  var ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path');
+  svg.setAttribute('viewBox', '0 0 12 12'); svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', 'M4.5 2.5H2.5v7h7v-2M7 2.5h2.5V5M9.5 2.5 5.5 6.5');
+  path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.4'); path.setAttribute('stroke-linecap', 'round'); path.setAttribute('stroke-linejoin', 'round');
+  svg.appendChild(path); a.appendChild(svg);
+  return a;
+}
+function stages(runs, pl) {
+  var trials = runs.filter(function (r) { return r.kind === 'trial'; });
+  var fin = runs.filter(function (r) { return r.kind === 'final'; })[0];
+  var nd = trials.filter(function (r) { return r.status === 'done'; }).length;
+  var su = DATA.setup || {}, last = (su.lines || []).slice(-1)[0] || '';
+  var list = [
+    { name: 'Setup', st: su.done ? 'done' : (last ? 'running' : 'queued'),
+      note: su.done ? 'Data and weights in place' : (last || 'Not started') },
+    { name: 'Short trials', st: !trials.length ? 'queued' : nd === trials.length ? 'done' : trials.some(function (r) { return r.status === 'running'; }) ? 'running' : (nd ? 'stopped' : 'queued'),
+      note: trials.length ? nd + ' of ' + trials.length + ' finished' : 'Not planned yet' },
+    { name: 'Final run', st: fin ? fin.status : 'queued',
+      note: fin ? (fin.rows.length + ' of ' + fin.epochs + ' passes') : 'After the trials' },
+    { name: 'Frozen tests', st: (DATA.scores || []).length ? 'done' : 'queued',
+      note: (DATA.scores || []).length ? (function () { var n = scored().order.length; return n + (n === 1 ? ' detector scored' : ' detectors scored'); })() : 'After the final run' }
+  ];
+  return h('div', { class: 'stages' }, list.map(function (x) {
+    return h('div', { class: 'stage' + (x.st === 'running' ? ' is-now' : x.st === 'queued' ? ' is-wait' : '') },
+      h('div', { class: 's-top' }, mark(x.st), x.name), h('div', { class: 's-note' }, x.note));
+  }));
+}
+function nowCard(runs, pl, color) {
+  var run = runs.filter(function (r) { return r.status === 'running'; })[0];
+  if (!run) {
+    var su = DATA.setup || {};
+    var msg = !su.done ? 'Getting the machine ready: ' + ((su.lines || []).slice(-1)[0] || 'starting')
+      : runs.some(function (r) { return r.status === 'queued'; }) ? 'Nothing is training this minute. The next run should start shortly.'
+      : 'Nothing is training right now.';
+    return h('section', { class: 'card' }, h('div', { class: 'empty' }, msg));
+  }
+  var l = run.live || {}, done = run.rows.length, p = pl[run.name] || {};
+  var group = runs.filter(function (r) { return r.kind === run.kind; });
+  var idx = group.indexOf(run) + 1;
+  var speed = l.its && run.batch ? Math.round(l.its * run.batch) : null;
+  var where = l.phase === 'val' ? 'checking this pass against the validation images'
+    : (l.pct != null ? l.pct + '% through this pass' : 'starting');
+  var el = h('section', { class: 'card', style: '--c: var(' + color[run.name] + ')' },
+    h('div', { class: 'now' },
+      h('div', null,
+        h('div', { class: 'live' }, h('i'), 'Training now'),
+        h('div', { class: 'who' }, run.label),
+        h('p', { class: 'what' }, (run.kind === 'trial' ? 'Trial ' + idx + ' of ' + group.length + '. ' : '') + run.what)),
+      h('div', null,
+        h('div', { class: 'epoch-line' },
+          h('b', { class: 'num' }, 'Pass ' + Math.min(done + 1, run.epochs) + ' of ' + run.epochs),
+          h('span', null, where)),
+        track(run, true),
+        h('div', { class: 'facts' },
+          h('div', { class: 'fact' }, h('div', { class: 'k' }, 'This run ends'),
+            h('div', { class: 'v num' }, p.endsAt ? '≈ ' + clock(p.endsAt).t : '–'),
+            h('div', { class: 'n' }, left(p.left, p.endsAt))),
+          h('div', { class: 'fact' }, h('div', { class: 'k' }, run.kind === 'trial' ? 'All trials end' : 'One pass takes'),
+            h('div', { class: 'v num' }, run.kind === 'trial' ? (pl._all != null ? '≈ ' + clock(Date.now() + pl._all * 1000).t : '–') : dur(p.epoch)),
+            h('div', { class: 'n' }, run.kind === 'trial' ? left(pl._all) : '')),
+          h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Speed'),
+            h('div', { class: 'v num' }, speed ? speed + ' images/s' : '–'),
+            h('div', { class: 'n' }, p.epoch ? dur(p.epoch) + ' per pass' : ''))))));
+  return el;
+}
+function tiles() {
+  var m = DATA.machine || {}, out = [];
+  var up = m.up_since ? (DATA.collected_at || Date.now() / 1000) - m.up_since : null;
+  function tile(k, v, n, meter) {
+    return h('div', { class: 'tile' }, h('div', { class: 'k' }, k), h('div', { class: 'v num' }, v),
+      meter != null ? h('div', { class: 'meter' }, h('i', { style: '--w:' + Math.max(0, Math.min(100, meter)) + '%' })) : null,
+      n ? h('div', { class: 'n' }, n) : null);
+  }
+  out.push(tile('GPU working', m.gpu_util != null ? Math.round(m.gpu_util) + '%' : '–',
+    (m.gpu_name || '').replace('NVIDIA GeForce ', '') + (m.temp != null ? ' · ' + Math.round(m.temp) + ' °C' : ''), m.gpu_util));
+  out.push(tile('GPU memory', m.mem_used != null ? [(m.mem_used / 1024).toFixed(1), h('small', null, ' of ' + (m.mem_total / 1024).toFixed(0) + ' GB')] : '–',
+    null, m.mem_total ? 100 * m.mem_used / m.mem_total : null));
+  out.push(tile('Machine on for', up != null ? dur(up) : '–',
+    m.up_since ? 'since ' + clock((m.up_since + skew()) * 1000).s : null));
+  out.push(tile('Disk', m.disk_total ? [Math.round(m.disk_used / 1e9), h('small', null, ' of ' + Math.round(m.disk_total / 1e9) + ' GB')] : '–',
+    null, m.disk_total ? 100 * m.disk_used / m.disk_total : null));
+  var b = (DATA.backup || []).slice(-1)[0] || '', bm = /(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) sent (\d+), failed (\d+)/.exec(b);
+  var bt = bm ? Date.parse(bm[1].replace(' ', 'T') + 'Z') : null;
+  out.push(tile('Last backup', bt ? clock(bt).s : '–',
+    bm ? (bm[3] !== '0' ? bm[3] + ' file(s) failed' : (bm[2] === '0' ? 'nothing new to save' : bm[2] + ' file(s) saved')) : 'every 30 min'));
+  return h('div', { class: 'tiles' }, out);
+}
+
+/* ---------- cost ---------- */
+function skew() {                                // this clock minus the machine's
+  return DATA.now && DATA.collected_at ? DATA.collected_at - DATA.now : 0;
+}
+function refNow() {                              // "now" for money: frozen when contact is lost
+  var age = DATA.collected_at ? Date.now() / 1000 - DATA.collected_at : null;
+  return age != null && age < 300 && !DATA.problem ? Date.now() / 1000 : DATA.collected_at;
+}
+function money(runs, pl) {
+  var m = DATA.machine || {}, sk = skew(), ref = refNow();
+  var up = m.up_since && ref ? Math.max(0, ref - (m.up_since + sk)) : null;
+  var per = runs.map(function (r) {
+    var rows = r.rows || [], lastT = rows.length ? rows[rows.length - 1].t || 0 : 0, spent;
+    if (r.status === 'queued') spent = 0;
+    else if (r.status === 'running') spent = r.t_start && ref ? Math.max(0, ref - (r.t_start + sk)) : lastT + ((r.live || {}).elapsed || 0);
+    else spent = r.t_start && r.t_end && r.t_end > r.t_start ? r.t_end - r.t_start : lastT;
+    var waiting = r.status === 'running' || r.status === 'queued';
+    return { run: r, spent: spent, left: waiting ? (pl[r.name] || {}).left : 0 };
+  });
+  function total(kind, key) {
+    var t = 0, bad = false;
+    per.forEach(function (x) { if (x.run.kind === kind) { if (x[key] == null) bad = true; else t += x[key]; } });
+    return bad ? null : t;
+  }
+  var fin = runs.filter(function (r) { return r.kind === 'final'; })[0], planned = null;
+  if (!fin) {                                    // not started: passes from the page, pace from the trials
+    var a = pl._refN, b = DATA.lists ? DATA.lists['train.txt'] : null;   // the final run reads the full list
+    var ratio = a && b ? b / a : 1.9, passes = setting('final_passes') || 30;
+    planned = { passes: passes, views: b, pass: pl._ref ? pl._ref * ratio : null };
+    planned.left = planned.pass == null ? null : planned.pass * passes;
+  }
+  var tested = (DATA.scores || []).length > 0;
+  var phases = [
+    { k: 'trial', name: 'Short trials', spent: total('trial', 'spent'), left: total('trial', 'left') },
+    { k: 'final', name: 'Final run', spent: fin ? total('final', 'spent') : 0, left: fin ? total('final', 'left') : planned.left,
+      note: planned ? planned.passes + ' passes planned' : null },
+    { k: 'tests', name: 'Frozen tests', spent: null, left: tested ? 0 : ((DATA.plan || {}).tests_hours || 1) * 3600,
+      note: tested ? 'done' : 'assumed' }
+  ];
+  var inRuns = 0; per.forEach(function (x) { inRuns += x.spent || 0; });
+  phases.push({ k: 'other', name: 'Setup, scoring and idle time', spent: up == null ? null : Math.max(0, up - inRuns), left: null });
+  var left = 0; phases.forEach(function (p) { if (p.k !== 'other' && left != null) left = p.left == null ? null : left + p.left; });
+  return { up: up, ref: ref, per: per, phases: phases, left: left, planned: planned, since: m.up_since ? m.up_since + sk : null };
+}
+function save(key, v) {
+  SET[key] = v; state.saveNote = null;
+  if (location.protocol === 'file:') {
+    try { localStorage.setItem('board.settings', JSON.stringify(SET)); } catch (e) {}
+    render(); return;
+  }
+  var body = {}; body[key] = v; state.saving += 1; render();
+  fetch('settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (d) { state.saving -= 1; SET = d; render(); })
+    .catch(function () { state.saving -= 1; state.saveNote = 'Not saved: the board did not answer. The page will go back to the saved value.'; render(); });
+}
+function field(label, key, o) {
+  var v = o.fixed != null ? o.fixed : setting(key);
+  var input = h('input', { type: 'number', inputmode: 'decimal', min: o.min, max: o.max, step: o.step, id: 'set-' + key,
+    value: v == null ? '' : v, placeholder: o.empty || '', disabled: o.fixed != null ? '' : null,
+    onkeydown: function (ev) { if (ev.key === 'Enter') ev.target.blur(); },
+    onchange: function (ev) {
+      var raw = ev.target.value.trim(), x = raw === '' ? null : Number(raw);
+      if (x == null && !o.empty) { ev.target.value = v == null ? '' : v; return; }
+      if (x != null && (!isFinite(x) || x < o.min || x > o.max)) { ev.target.value = v == null ? '' : v; return; }
+      if (x != null && o.whole) x = Math.round(x);
+      if (x !== v) save(key, x);
+    } });
+  return h('label', { class: 'field' }, label,
+    h('span', { class: 'box' + (o.fixed != null ? ' is-fixed' : '') }, o.before ? h('span', { class: 'u' }, o.before) : null, input, o.after ? h('span', { class: 'u' }, o.after) : null));
+}
+function costCard(runs, pl) {
+  var mo = money(runs, pl), price = setting('price'), limit = setting('limit');
+  var fin = runs.filter(function (r) { return r.kind === 'final'; })[0];
+  function cost(sec) { return sec == null || price == null ? null : sec / 3600 * price; }
+  var spent = cost(mo.up), toCome = cost(mo.left), proj = spent == null || toCome == null ? null : spent + toCome;
+  var card = h('section', { class: 'card', id: 'cost' },
+    h('header', null,
+      h('div', null, h('h2', null, 'Cost'),
+        h('p', { class: 'sub' }, mo.since ? 'Counted from when the machine started, ' + clock(mo.since * 1000).s + (DATA.offline ? ' until it was destroyed, ' + clock(DATA.collected_at * 1000).s + '.' : '. It charges for every hour it is on, training or not.') : 'Waiting for the machine to say when it started.')),
+      h('div', { class: 'fields' },
+        field('Price', 'price', { min: 0, max: 1000, step: 0.001, before: '$', after: 'per hour' }),
+        field('Spending limit', 'limit', { min: 0, max: 1000000, step: 1, before: '$', empty: 'none' }),
+        field('Final run length', 'final_passes', { min: 1, max: 500, step: 1, whole: true, after: 'passes', fixed: fin ? fin.epochs : null }))));
+  if (price == null) {
+    card.appendChild(h('p', { class: 'empty' }, 'Enter the price per hour to see what this is costing.'));
+    return card;
+  }
+  var done = mo.left === 0, facts = [
+    h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Spent so far'), h('div', { class: 'v num' }, usd(spent)),
+      h('div', { class: 'n' }, mo.up != null ? 'on for ' + dur(mo.up) : '')),
+    h('div', { class: 'fact' }, h('div', { class: 'k' }, done ? 'Total for the work' : 'Projected total'), h('div', { class: 'v num' }, proj == null ? '–' : (done ? '' : '≈ ') + usd(proj)),
+      h('div', { class: 'n' }, proj == null ? 'needs one finished pass to estimate' : done ? 'everything planned has run' : 'all done about ' + clock((mo.ref + mo.left) * 1000).s))];
+  if (limit != null) {
+    var room = proj == null ? null : limit - proj, gone = spent != null && spent >= limit;
+    facts.push(h('div', { class: 'fact' }, h('div', { class: 'k' }, room == null ? 'Against the limit' : room >= 0 ? 'Room under the limit' : 'Over the limit by'),
+      h('div', { class: 'v num' }, room == null ? '–' : usd(Math.abs(room))),
+      h('div', { class: 'n ' + (room == null ? '' : room >= 0 ? 'ok' : 'over') }, room == null ? '' : room >= 0 ? 'the plan fits' : 'the plan does not fit')));
+    var hit = !DATA.offline && price > 0 && spent != null ? clock((mo.ref + (limit - spent) / price * 3600) * 1000) : null;
+    if (!DATA.offline) facts.push(h('div', { class: 'fact' }, h('div', { class: 'k' }, gone ? 'Limit passed' : 'Limit reached'),
+      h('div', { class: 'v num' }, !hit ? '–' : hit.day ? hit.day.charAt(0).toUpperCase() + hit.day.slice(1) : hit.t),
+      h('div', { class: 'n' }, !hit ? '' : (hit.day ? hit.t + ', ' : '') + (gone ? 'and the machine is still on' : 'if the machine stays on') + ' · the limit buys ' + hours(limit / price * 3600))));
+  }
+  card.appendChild(h('div', { class: 'money' }, facts));
+
+  if (spent != null) {                           // one bar: spent, still to come, the limit
+    var top = Math.max(limit || 0, proj || spent, 0.01) * 1.04, bar = h('div', { class: 'bar', role: 'img' });
+    function w(v) { return Math.max(0, Math.min(100, 100 * v / top)).toFixed(2) + '%'; }
+    bar.setAttribute('aria-label', 'Spent ' + usd(spent) + (proj != null ? ', projected ' + usd(proj) : '') + (limit != null ? ', limit ' + usd(limit) : ''));
+    if (proj != null) bar.appendChild(h('i', { class: 'proj', style: '--p:' + w(proj) }));
+    bar.appendChild(h('i', { class: 'spent', style: '--s:' + w(spent) }));
+    var worst = proj != null ? proj : spent, key = [h('span', null, h('i', { style: 'background: var(--lamp)' }), 'Spent ' + usd(spent))];
+    if (proj != null && !done) key.push(h('span', null, h('i', { style: 'background: rgba(240,201,135,0.3)' }), 'Still to come ' + usd(toCome)));
+    if (limit != null) {
+      if (worst > limit) { bar.appendChild(h('i', { class: 'over', style: '--l:' + w(limit) + ';--o:' + w(worst - limit) }));
+        key.push(h('span', null, h('i', { style: 'background: rgba(220,60,61,0.7)' }), 'Past the limit ' + usd(worst - limit))); }
+      bar.appendChild(h('i', { class: 'cap', style: '--l:' + w(limit) }));
+      key.push(h('span', null, h('i', { style: 'background: var(--ink); width: 2px; height: 12px' }), 'Limit ' + usd(limit)));
+    }
+    card.appendChild(bar); card.appendChild(h('div', { class: 'bar-key' }, key));
+  }
+
+  function line(name, note, sp, lf, cls) {       // seconds in, hours and dollars out
+    var tot = !sp && !lf ? null : (sp || 0) + (lf || 0);
+    function cell(sec, dash) { return sec == null || (sec === 0 && !dash) ? h('td', { class: 'dim' }, dash || '–') : h('td', null, usd(cost(sec)), ' ', h('small', null, hours(sec))); }
+    return h('tr', { class: cls || null }, h('td', null, name, note ? [' ', h('small', null, '· ' + note)] : null),
+      cell(sp), lf === 0 ? h('td', { class: 'dim' }, 'nothing') : cell(lf, 'not estimated'), cell(tot));
+  }
+  var head = h('thead', null, h('tr', null, h('th', null, 'Phase'), h('th', null, 'Spent so far'), h('th', null, 'Still to come'), h('th', null, 'Projected')));
+  var body = h('tbody');
+  mo.phases.forEach(function (p) {
+    body.appendChild(p.k === 'other' ? line(p.name, null, p.spent, null) : p.k === 'tests' && p.left === 0 ? line(p.name, 'done, counted in the last row', null, 0) : line(p.name, p.note, p.spent, p.left));
+  });
+  body.appendChild(line('Overall', null, mo.up, mo.left, 'sum'));
+  card.appendChild(h('div', { class: 'scroll phases' }, h('table', null, head, body)));
+
+  var runsBody = h('tbody');
+  mo.per.forEach(function (x) { runsBody.appendChild(line(x.run.label, STATUS[x.run.status].toLowerCase(), x.spent, x.left)); });
+  if (mo.planned) runsBody.appendChild(line('Final run', 'not started, ' + mo.planned.passes + ' passes' + (mo.planned.pass ? ' of about ' + dur(mo.planned.pass) : ''), 0, mo.planned.left));
+  card.appendChild(h('details', null, h('summary', null, 'Show the cost of each run'),
+    h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, 'Run'), h('th', null, 'Spent so far'), h('th', null, 'Still to come'), h('th', null, 'Projected'))), runsBody))));
+
+  var notes = [];
+  if (mo.planned && mo.planned.pass) {
+    var each = cost(mo.planned.pass), say = 'The final run is not started: ' + mo.planned.passes + ' passes of the large model over ' +
+      (mo.planned.views ? mo.planned.views.toLocaleString() + ' training views' : 'all training views') + ', about ' + dur(mo.planned.pass) + ' and ' + usd(each) + ' a pass.';
+    if (limit != null && each > 0 && spent != null && mo.left != null) {
+      var fit = Math.floor((limit - spent - cost(mo.left - mo.planned.left)) / each);
+      say += fit > 0 ? ' The limit has room for about ' + fit + ' such passes.' : ' The limit leaves no room for it.';
+    }
+    notes.push(say);
+  }
+  if (!DATA.offline) notes.push('Estimates follow the pace measured so far. Time between phases is not in "still to come", and charging stops only when the machine is destroyed.');
+  if (state.saveNote) notes.push(state.saveNote);
+  notes.forEach(function (t) { card.appendChild(h('p', { class: 'note' }, t)); });
+  return card;
+}
+
+function trialsCard(runs, pl, color) {
+  var trials = runs.filter(function (r) { return r.kind === 'trial'; });
+  if (!trials.length) return null;
+  var info = (DATA.rung_info || {})[trials[0].rung] || {};
+  var base = trials.filter(function (r) { return /_base$/.test(r.name); })[0];
+  var bb = base && bestRow(base);
+  var rows = [h('div', { class: 'row head' }, h('div', null, 'Trial'), h('div', null, 'Progress'),
+    h('div', { class: 'r' }, 'Overall score'), h('div', { class: 'r' }, 'Animals found'),
+    h('div', { class: 'r' }, 'Detections that are right'), h('div', { class: 'r' }, 'One pass'))];
+  trials.forEach(function (r) {
+    var b = bestRow(r), p = pl[r.name] || {}, delta = null;
+    if (b && bb && r !== base) {
+      var d = (b.m50 - bb.m50) * 100, tag = ' pts vs baseline';
+      if (r.status !== 'done') {                 // mid-run: compare like with like
+        var mine = r.rows[r.rows.length - 1], same = base.rows.filter(function (x) { return x.e === mine.e; })[0];
+        if (same) { d = (mine.m50 - same.m50) * 100; tag = ' pts vs baseline at pass ' + mine.e; }
+      }
+      delta = h('span', null, h('span', { class: d >= 0 ? 'up' : 'dn' }, d >= 0 ? '▲ ' : '▼ '), Math.abs(d).toFixed(1) + tag);
+    }
+    var when = r.status === 'running' ? (p.left != null ? dur(p.left) + ' left' : '')
+      : r.status === 'queued' ? (p.endsAt ? 'ends about ' + clock(p.endsAt).s : '')
+      : r.status === 'done' ? 'best at pass ' + (b ? b.e : '–') : ((r.live || {}).error || '');
+    function val(k, v, sub, dim) {
+      return h('div', { class: 'val num' + (dim ? ' dim' : ''), 'data-k': k }, h('b', null, v), sub ? (typeof sub === 'string' ? h('span', null, sub) : sub) : null);
+    }
+    rows.push(h('div', { class: 'row' + (r.status === 'running' ? ' is-running' : ''), style: '--c: var(' + color[r.name] + ')' },
+      h('div', { class: 'name' }, h('i', { class: 'key' }), h('div', null, h('b', null, r.label), h('span', null, r.what))),
+      h('div', { class: 'prog' }, h('div', { class: 'chip' }, mark(r.status), STATUS[r.status] + (when ? ' · ' + when : '')), track(r)),
+      val('Overall score', b ? pct(b.m50) : '–', delta || (r === base && b ? 'the yardstick' : null), !b),
+      val('Animals found', b ? pct(b.r) : '–', null, !b),
+      val('Detections that are right', b ? pct(b.p) : '–', null, !b),
+      val('One pass', p.epoch ? dur(p.epoch) : '–', p.epoch && !epochSeconds(r) ? 'estimate' : null, !p.epoch)));
+  });
+  return h('section', { class: 'card' },
+    h('header', null, h('div', null, h('h2', null, info.label || 'Trials'), h('p', { class: 'sub' }, info.what || ''))),
+    h('div', { class: 'rows' }, rows),
+    h('p', { class: 'note' }, 'Each trial shows its best pass. Differences under about one point are noise: every trial runs once.'));
+}
+
+/* ---------- line chart ---------- */
+function niceTicks(lo, hi) {
+  var span = hi - lo || 0.01, step = Math.pow(10, Math.floor(Math.log10(span / 4))), m = span / 4 / step;
+  step *= m > 5 ? 10 : m > 2 ? 5 : m > 1 ? 2 : 1;
+  var a = Math.floor(lo / step) * step, b = Math.ceil(hi / step) * step, t = [], v;
+  for (v = a; v <= b + step / 2; v += step) t.push(Math.round(v / step) * step);
+  return { ticks: t, step: step };
+}
+function chart(runs, color, key) {
+  var met = METRICS.filter(function (m) { return m.k === key; })[0] || METRICS[0];
+  var have = runs.filter(function (r) { return (r.rows || []).some(function (x) { return x[met.k] != null; }); });
+  var box = h('div', null);
+  if (!have.length) {
+    box.appendChild(h('div', { class: 'empty' }, 'No finished pass yet. The first point appears when a run completes its first pass and is checked against the validation images.'));
+    return box;
+  }
+  var W = 1040, H = 320, L = 46, R = 78, T = 14, B = 34;
+  var maxE = Math.max.apply(null, runs.map(function (r) { return r.epochs || (r.rows || []).length || 1; }));
+  var vals = []; have.forEach(function (r) { r.rows.forEach(function (x) { if (x[met.k] != null) vals.push(x[met.k] * 100); }); });
+  var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+  if (hi - lo < 2) { lo -= 1; hi += 1; }
+  var nt = niceTicks(Math.max(0, lo), Math.min(100, hi)), y0 = nt.ticks[0], y1 = nt.ticks[nt.ticks.length - 1];
+  function X(e) { return L + (maxE <= 1 ? 0.5 : (e - 1) / (maxE - 1)) * (W - L - R); }
+  function Y(v) { return T + (1 - (v - y0) / (y1 - y0)) * (H - T - B); }
+  var svg = s('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': met.name + ' after each pass, one line per run' });
+  nt.ticks.forEach(function (t) {
+    svg.appendChild(s('line', { x1: L, x2: W - R, y1: Y(t), y2: Y(t), stroke: t === y0 ? 'var(--axis)' : 'var(--grid)', 'stroke-width': 1 }));
+    svg.appendChild(s('text', { x: L - 10, y: Y(t) + 4, 'text-anchor': 'end' }, (nt.step < 1 ? t.toFixed(1) : t) + '%'));
+  });
+  var e, stepE = maxE > 24 ? 5 : maxE > 12 ? 2 : 1;
+  for (e = 1; e <= maxE; e++) if (e === 1 || e % stepE === 0)
+    svg.appendChild(s('text', { x: X(e), y: H - 12, 'text-anchor': 'middle' }, e));
+  svg.appendChild(s('text', { x: W - R, y: H + 6, 'text-anchor': 'end' }, 'pass'));
+  var ends = [];
+  have.forEach(function (r) {
+    var pts = r.rows.filter(function (x) { return x[met.k] != null; });
+    var d = pts.map(function (x, i) { return (i ? 'L' : 'M') + X(x.e).toFixed(1) + ' ' + Y(x[met.k] * 100).toFixed(1); }).join(' ');
+    var c = 'var(' + color[r.name] + ')';
+    if (pts.length > 1) svg.appendChild(s('path', { d: d, fill: 'none', stroke: c, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    var last = pts[pts.length - 1];
+    svg.appendChild(s('circle', { cx: X(last.e), cy: Y(last[met.k] * 100), r: 4.5, fill: c, stroke: 'var(--card)', 'stroke-width': 2 }));
+    ends.push({ x: X(last.e), y: Y(last[met.k] * 100), v: last[met.k] });
+  });
+  ends.sort(function (a, b) { return a.y - b.y; });
+  ends.forEach(function (p, i) { p.ly = i && p.y - ends[i - 1].ly < 15 ? ends[i - 1].ly + 15 : p.y; });
+  ends.forEach(function (p) { svg.appendChild(s('text', { x: p.x + 11, y: p.ly + 4, class: 'endv' }, pct(p.v))); });
+  var cross = s('line', { y1: T, y2: H - B, stroke: 'var(--axis)', 'stroke-width': 1, visibility: 'hidden' });
+  svg.insertBefore(cross, svg.firstChild);
+  var plot = h('div', { class: 'plot', tabindex: '0', 'aria-label': met.name + ' chart. Use left and right arrow keys to read each pass.' }), tip = h('div', { class: 'tip', hidden: '' });
+  plot.appendChild(svg); plot.appendChild(tip);
+  var cur = null;
+  function show(ep) {
+    ep = Math.max(1, Math.min(maxE, ep)); cur = ep;
+    cross.setAttribute('x1', X(ep)); cross.setAttribute('x2', X(ep)); cross.setAttribute('visibility', 'visible');
+    tip.textContent = ''; tip.appendChild(h('div', { class: 't' }, 'After pass ' + ep));
+    have.forEach(function (r) {
+      var row = r.rows.filter(function (x) { return x.e === ep; })[0];
+      tip.appendChild(h('div', { class: 'l', style: '--c: var(' + color[r.name] + ')' }, h('i'), h('b', { class: 'num' }, row ? pct(row[met.k]) : '–'), h('span', null, r.label)));
+    });
+    tip.hidden = false;
+    var w = plot.clientWidth, px = X(ep) / W * w, tw = tip.offsetWidth;
+    tip.style.left = Math.max(0, Math.min(w - tw, px + 14 + tw > w ? px - tw - 14 : px + 14)) + 'px';
+    tip.style.top = '8px';
+  }
+  function hide() { tip.hidden = true; cross.setAttribute('visibility', 'hidden'); cur = null; }
+  plot.addEventListener('pointermove', function (ev) {
+    var r = svg.getBoundingClientRect(), x = (ev.clientX - r.left) / r.width * W;
+    show(Math.round(1 + (x - L) / (W - L - R) * (maxE - 1)));
+  });
+  plot.addEventListener('pointerleave', hide);
+  plot.addEventListener('blur', hide);
+  plot.addEventListener('focus', function () { if (cur == null) show(Math.max.apply(null, have.map(function (r) { return r.rows.length; }))); });
+  plot.addEventListener('keydown', function (ev) {
+    if (ev.key === 'ArrowLeft') { show((cur || 1) - 1); ev.preventDefault(); }
+    if (ev.key === 'ArrowRight') { show((cur || 0) + 1); ev.preventDefault(); }
+    if (ev.key === 'Escape') hide();
+  });
+  if (have.length > 1) box.appendChild(h('div', { class: 'legend' }, have.map(function (r) {
+    return h('span', { style: '--c: var(' + color[r.name] + ')' }, h('i'), r.label);
+  })));
+  box.appendChild(plot);
+  var tb = h('table', null, h('thead', null, h('tr', null, h('th', null, 'Pass'), have.map(function (r) { return h('th', null, r.label); }))));
+  var body = h('tbody');
+  for (e = 1; e <= maxE; e++) {
+    var any = false, tr = h('tr', null, h('td', null, e), have.map(function (r) {
+      var row = r.rows.filter(function (x) { return x.e === e; })[0]; if (row) any = true;
+      return h('td', null, row ? pct(row[met.k]) : '');
+    }));
+    if (any) body.appendChild(tr);
+  }
+  tb.appendChild(body);
+  box.appendChild(h('details', null, h('summary', null, 'Show these numbers as a table'), h('div', { class: 'scroll' }, tb)));
+  return box;
+}
+function chartCard(title, runs, color, id) {
+  var met = METRICS.filter(function (m) { return m.k === state.metric; })[0] || METRICS[0];
+  var body = h('div', { id: id });
+  function draw() { body.textContent = ''; body.appendChild(chart(runs, color, state.metric)); }
+  var say = h('p', { class: 'sub' }, met.say);
+  var tabs = h('div', { class: 'tabs', role: 'group', 'aria-label': 'Which number to plot' }, METRICS.map(function (m) {
+    return h('button', { type: 'button', 'aria-pressed': String(m.k === state.metric), onclick: function () {
+      state.metric = m.k; try { localStorage.setItem('board.metric', m.k); } catch (e) {}
+      render();
+    } }, m.name);
+  }));
+  draw();
+  return h('section', { class: 'card' }, h('header', null, h('div', null, h('h2', null, title), say), tabs), body);
+}
+function finalCard(runs, pl, color) {
+  var fin = runs.filter(function (r) { return r.kind === 'final'; })[0];
+  if (!fin) return h('section', { class: 'card' }, h('header', null, h('h2', null, 'Final run')),
+    h('p', { class: 'empty' }, 'Not started. Once the short trials have picked the settings, one long run trains on all the training views. Its progress and scores appear here.'));
+  var b = bestRow(fin), p = pl[fin.name] || {};
+  return h('section', { class: 'card', style: '--c: var(' + color[fin.name] + ')' },
+    h('header', null, h('div', null, h('h2', null, 'Final run'), h('p', { class: 'sub' }, fin.what))),
+    h('div', { class: 'chip' }, mark(fin.status), STATUS[fin.status] + ' · pass ' + Math.min(fin.rows.length + (fin.status === 'running' ? 1 : 0), fin.epochs) + ' of ' + fin.epochs + (p.endsAt ? ' · ends about ' + clock(p.endsAt).s : '')),
+    track(fin),
+    h('div', { class: 'facts' },
+      h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Overall score'), h('div', { class: 'v num' }, b ? pct(b.m50) : '–')),
+      h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Animals found'), h('div', { class: 'v num' }, b ? pct(b.r) : '–')),
+      h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Detections that are right'), h('div', { class: 'v num' }, b ? pct(b.p) : '–'))));
+}
+var MODES = { full1280: 'whole frame, 1280', full1920: 'whole frame, 1920', full2560: 'whole frame, 2560', tiles1280: 'tiles' };
+var WHO = { catdet_v1: 'In use today', c2_final: 'New detector' };
+function whoName(who) {
+  if (WHO[who]) return WHO[who];
+  var run = (DATA.runs || []).filter(function (r) { return r.name === who; })[0];
+  return run ? run.label : who;
+}
+var TROWS = [
+  { say: 'Cats found', on: 'when at most 5% of dogs are marked as cats', set: 'all', key: 'cats_found_at_5pct_dogs', up: true },
+  { say: 'Cats found', on: 'every labelled cat', set: 'all', key: 'cats_found_tolerant', up: true },
+  { say: 'Cats found', on: 'small cats, 16 to 32 px in a 1280 sweep', set: 'all', key: 'cats_found_tolerant_16-32px', up: true },
+  { say: 'Cats found', on: 'tiny cats, under 16 px', set: 'all', key: 'cats_found_tolerant_0-16px', up: true },
+  { say: 'Marked as a cat', on: 'dogs', set: 'all', key: 'dog_drawn_as_cat' },
+  { say: 'Marked as a cat', on: 'other animals', set: 'all', key: 'other_animal_drawn_as_cat' },
+  { say: 'Marked as a cat', on: 'cows, goats, sheep and other livestock, held out', set: 'other_animals', key: 'other_animal_drawn_as_cat' },
+  { say: 'Marked as a cat', on: 'things that are not animals', set: 'all', key: 'not_animal_drawn_as_cat' },
+  { say: 'False cat boxes per frame', on: 'frames where everything is known', set: 'all', key: 'false_cat_boxes_per_frame', per: true }
+];
+function scored() {
+  /* one entry per model: its test files merged, {mode: {summary, secs}} */
+  var out = {}, order = [];
+  (DATA.scores || []).forEach(function (one) {
+    var who = String(one.name).split('__')[0], d = one.data || {};
+    if (!out[who]) { out[who] = {}; order.push(who); }
+    Object.keys(d.modes || {}).forEach(function (mode) {
+      var m = out[who][mode] || (out[who][mode] = { summary: {}, secs: null, frames: 0 });
+      var sum = d.modes[mode].summary || {};
+      Object.keys(sum).forEach(function (set) {
+        if (set === 'all' && d.tests && d.tests !== 'catdet_tests_v2') return;   /* every file has an "all"; the main tests' is the one shown */
+        m.summary[set] = sum[set];
+      });
+      if ((d.frames || 0) >= m.frames) { m.frames = d.frames || 0; m.secs = (d.seconds_per_frame || {})[mode]; }
+    });
+  });
+  return { by: out, order: order };
+}
+function testsTable(cols, thr) {
+  var head = h('tr', null, h('th', null, ''));
+  cols.forEach(function (c) { head.appendChild(h('th', null, c.who, h('small', null, c.mode))); });
+  var body = h('tbody');
+  TROWS.forEach(function (row) {
+    var vals = cols.map(function (c) { return ((c.data.summary[row.set] || {})[thr] || {})[row.key]; });
+    var nums = vals.filter(function (x) { return x && x.value != null; }).map(function (x) { return x.value; });
+    if (!nums.length) return;
+    var best = row.up ? Math.max.apply(null, nums) : Math.min.apply(null, nums);
+    var tr = h('tr', null, h('td', null, row.say, h('small', null, row.on)));
+    vals.forEach(function (x) {
+      if (!x || x.value == null) { tr.appendChild(h('td', null, '–')); return; }
+      tr.appendChild(h('td', { class: x.value === best ? 'best' : null },
+        row.per ? x.value.toFixed(2) : pct(x.value), h('small', null, x.n + ' of ' + x.of + (x.conf != null ? ' · confidence ' + x.conf.toFixed(2) + ' and up' : ''))));
+    });
+    body.appendChild(tr);
+  });
+  var tr = h('tr', null, h('td', null, 'Time per frame', h('small', null, 'on the rented machine')));
+  var secs = cols.map(function (c) { return c.data.secs; }).filter(function (x) { return x != null; });
+  cols.forEach(function (c) {
+    tr.appendChild(h('td', { class: c.data.secs != null && c.data.secs === Math.min.apply(null, secs) ? 'best' : null },
+      c.data.secs == null ? '–' : c.data.secs.toFixed(c.data.secs < 0.1 ? 3 : 2) + ' s'));
+  });
+  body.appendChild(tr);
+  return h('div', { class: 'scroll' }, h('table', { class: 'cmp' }, h('thead', null, head), body));
+}
+function testsCard() {
+  var sc = scored(), names = sc.order;
+  if (!names.length) return h('section', { class: 'card' }, h('header', null, h('h2', null, 'Frozen tests')),
+    h('p', { class: 'empty' }, 'Not run yet. These frames come from uploaders set aside before any cat detector was trained, and no model has learned from them. They give the honest comparison between the new detector and the one in use today.'));
+  var thr = ['conf0.05', 'conf0.25', 'conf0.50'].indexOf(state.conf) >= 0 ? state.conf : 'conf0.50';
+  var tabs = h('div', { class: 'tabs', role: 'group', 'aria-label': 'Confidence' },
+    [{ k: 'conf0.50', name: 'Sure boxes (0.5)' }, { k: 'conf0.25', name: 'Confidence 0.25' }, { k: 'conf0.05', name: 'Everything kept (0.05)' }].map(function (t) {
+      return h('button', { type: 'button', 'aria-pressed': String(t.k === thr), onclick: function () { state.conf = t.k; render(); } }, t.name);
+    }));
+  function colsOf(who) {
+    return Object.keys(MODES).filter(function (m) { return sc.by[who][m]; }).map(function (m) {
+      return { who: whoName(who), mode: MODES[m], data: sc.by[who][m] };
+    });
+  }
+  var old = sc.by.catdet_v1 ? 'catdet_v1' : null;
+  var fresh = names.filter(function (n) { return n !== old; });
+  var trials = fresh.filter(function (n) { return n !== 'c2_final'; });
+  var main = trials.length < fresh.length ? ['c2_final'] : trials;
+  function withOld(list) {
+    var cols = [];
+    if (old && sc.by[old].full1280) cols.push({ who: WHO[old], mode: MODES.full1280 + ' (the sweep today)', data: sc.by[old].full1280 });
+    list.forEach(function (n) { cols = cols.concat(colsOf(n)); });
+    return cols;
+  }
+  var cols = main.length ? withOld(main) : (old ? colsOf(old) : []);
+  var card = h('section', { class: 'card', id: 'tests' }, h('header', null, h('div', null, h('h2', null, 'Frozen tests'),
+    h('p', { class: 'sub' }, 'Frames of uploaders set aside before training; no model learned from them. Each column is one detector and one way of reading a frame. The best value in a row is bright.')), tabs),
+    testsTable(cols, thr));
+  if (main !== trials && trials.length) card.appendChild(h('details', null, h('summary', null, 'Show the short trials'),
+    testsTable(withOld(trials), thr)));
+  if (old && fresh.length) card.appendChild(h('details', null, h('summary', null, 'Show the detector in use today in every mode'),
+    testsTable(colsOf(old), thr)));
+  card.appendChild(h('p', { class: 'note' }, 'Cats found: higher is better. Marked as a cat and false boxes: lower is better. Only boxes of the cat class are counted. The first row is the one to choose by: it lets each detector pick its own confidence, the lowest that still marks at most 5% of the dogs as cats. The target set before training is 80% or more; the detector in use today draws about a third of unseen dogs as cats at its counting threshold.'));
+  return card;
+}
+function glossary() {
+  return h('section', { class: 'card' }, h('header', null, h('h2', null, 'What the words mean')),
+    h('dl', null,
+      h('div', null, h('dt', null, 'Pass'), h('dd', null, 'One full trip through the training images (an epoch). After each pass the model is checked on images it does not train on.')),
+      METRICS.map(function (m) { return h('div', null, h('dt', null, m.name), h('dd', null, m.say + ' Technical name: ' + m.tech + '.')); }),
+      h('div', null, h('dt', null, 'Validation images'), h('dd', null, 'Views kept out of training. Scores here average the cat and the dog class and only rank the trials; the frozen tests, which count cats alone, give the verdict.'))));
+}
+
+/* ---------- cat gate: its own tab ---------- */
+function view() { return location.hash === '#gate' ? 'gate' : 'detector'; }
+function viewTabs(v) {
+  var G = DATA.gate || {}, busy = !G.offline && (G.runs || []).some(function (r) { return r.active; });
+  function tab(k, name, dot) {
+    return h('a', { href: '#' + k, 'aria-current': v === k ? 'page' : null }, name, dot ? h('i', { title: 'Training now' }) : null);
+  }
+  return h('nav', { class: 'views', 'aria-label': 'Which training to show' }, tab('detector', 'Detector'), tab('gate', 'Cat gate', busy));
+}
+function gateFresh() {
+  var G = DATA.gate || {}, age = G.collected_at ? Date.now() / 1000 - G.collected_at : null, every = G.every || DATA.every || 60;
+  if (!DATA.gate) return { cls: 'fresh off', txt: 'Board needs a restart' };
+  if (G.offline || (age == null && !G.problem)) return { cls: 'fresh off', txt: 'No machine connected' };
+  if (age == null) return { cls: 'fresh down', txt: 'No contact with the machine yet' };
+  if (age > every * 4) return { cls: 'fresh ' + (G.problem ? 'down' : 'stale'), txt: 'Last heard from the machine ' + ago(age) };
+  return { cls: 'fresh', txt: 'Updated ' + ago(age) };
+}
+function gateHeader() {
+  var f = gateFresh();
+  return h('div', { class: 'top' },
+    h('div', null, h('div', { class: 'eyebrow' }, 'Street cats · cat gate'), h('h1', null, 'Training board')),
+    h('div', { class: 'top-side' }, h('div', { class: f.cls, id: 'fresh' }, h('i'), h('span', null, f.txt)), outLink()));
+}
+
+var GKEEP = '95%';                               // the share of cats every gate is made to keep before its mistakes are compared
+var GKIND = { cat: 'Cats', dog: 'Dogs', other_animal: 'Other animals', object: 'Objects' };
+var GORDER = ['dog', 'other_animal', 'object'];
+var GSIZE = { vits16: 'Small model', vitb16: 'Medium model', vitl16: 'Large model', vith16plus: 'Largest model' };
+var GSETS = ['v1_hits', 'v2_hits', 'animals', 'old_test'];
+var GTEST = { v1_hits: 'Boxes of the cat detector in use', v2_hits: 'Boxes of the new cat detector', animals: 'Livestock and other animals',
+  old_test: 'First gate test', sealed: 'Sealed half' };
+var GREF = { gen1: 'First cat gate' };
+var GPART = { base: 'Cat project answers, on boxes of the dog detector', animals: 'Other-animals project answers',
+  v1_cats: 'Cat detector in use: cat project answers', v1_animals: 'Cat detector in use: other-animals project answers',
+  v1_dogs: 'Cat detector in use: dogs from the dog project',
+  v2_cats: 'New cat detector: cat project answers', v2_animals: 'New cat detector: other-animals project answers',
+  v2_dogs: 'New cat detector: dogs from the dog project' };
+/* the table's columns: where each number is read, first place that has it.
+   cut '50' = the gate counts a box when it is at least half sure; 'eq' = at the cut that keeps 95% of cats */
+var GCOLS = [
+  { k: 'cats', g: 'kept', name: 'Cats', full: 'Cats kept', up: true, cut: '50', from: [['dev', 'cats']],
+    say: 'Of the real cats in the working half of the tests, the share the gate keeps when it counts every box it is at least half sure of.' },
+  { k: 'small', g: 'kept', name: 'Small cats', full: 'Small cats kept', up: true, cut: '50', from: [['dev', 'small']],
+    say: 'The same, for cats whose box is 64 pixels or less on its short side.' },
+  { k: 'wrong', g: 'wrong', name: 'Not cats among counted', full: 'Not cats among counted', cut: '50', from: [['dev', 'wrong']],
+    say: 'Of everything the gate counts as a cat in the whole store, the share that is not a cat. An estimate. Lower is better.' },
+  { k: 'dog1', name: 'Dogs', sub: 'detector in use', full: 'Dogs let through, detector in use', cut: 'eq', from: [['v1_hits', 'dog']],
+    say: 'Of the dogs under a box of the cat detector in use, the share the gate lets through as a cat.' },
+  { k: 'dog2', name: 'Dogs', sub: 'new detector', full: 'Dogs let through, new detector', cut: 'eq', from: [['v2_hits', 'dog']],
+    say: 'Of the dogs under a box of the new cat detector, the share the gate lets through as a cat.' },
+  { k: 'animal', name: 'Other animals', sub: 'animal test', full: 'Other animals let through', cut: 'eq', from: [['animals', 'other_animal'], ['dev', 'other_animal']],
+    say: 'Of the cows, goats and other animals in the animal test, the share the gate lets through as a cat.' },
+  { k: 'object', name: 'Objects', sub: 'first gate test', full: 'Objects let through', cut: 'eq', from: [['old_test', 'object'], ['dev', 'object']],
+    say: 'Of the objects in the first gate test, the share the gate lets through as a cat.' }
+];
+function focusRun(name) {                        // a redraw makes new rows: put the keyboard back on the same one
+  Array.prototype.forEach.call(document.querySelectorAll('tr.pick'), function (el) { if (el.getAttribute('data-run') === name) el.focus(); });
+}
+function gnum(n) { return n == null ? '–' : Number(n).toLocaleString(); }
+function pts(d) { return (Math.abs(d) * 100).toFixed(1); }
+
+/* --- reading one number, from a score report or from one line of a run's table --- */
+function localN(set, what) {                     // crops behind a number, from what this PC built
+  var sets = (((DATA.gate || {}).local || {}).tests || {}).sets || {}, kind = what === 'cats' ? 'cat' : what, n = 0, any = false;
+  if (what === 'small') return null;
+  (set === 'dev' ? Object.keys(sets) : [set]).forEach(function (k) {
+    var one = sets[k] || {}, half = set === 'dev' ? one.dev : (one.dev || one.continuity);
+    if (half && typeof half[kind] === 'number') { n += half[kind]; any = true; }
+  });
+  return any ? n : null;
+}
+function fromSets(sets, set, cut, what) {
+  var one = (sets || {})[set], c = one && one[cut === 'eq' ? 'at_eq' : 'at50'], k;
+  if (!c) return null;
+  /* where the test crops carry a store weight, "kept" is a share of the store's cats, not a count of crops */
+  var st = c.store || null, store = c.cats_basis === 'store', cats = st && st.n_cats != null ? st.n_cats : one.n_cat;
+  if (what === 'cats') return c.cats_kept == null ? null : { what: what, v: c.cats_kept, n: cats, ci: c.cats_kept_ci, store: store };
+  if (what === 'small') return c.small_cats_kept == null ? null
+    : { what: what, v: c.small_cats_kept, n: store && cats !== one.n_cat ? null : c.n_small_cats, store: store };
+  if (what === 'wrong') return st && st.not_cat_share_of_passed != null ? { what: what, v: st.not_cat_share_of_passed, n: st.n_passed_not_cats, store: true } : null;
+  k = (c.kinds || {})[what];
+  return k && k.passed != null ? { what: what, v: k.passed, n: k.n, ci: k.ci } : null;
+}
+function fromRow(row, set, cut, what) {
+  var v = row ? row[set + '_' + cut + '_' + what] : null;
+  if (v == null) return null;
+  if (row[set + '_' + cut + '_wrong'] != null && (what === 'cats' || what === 'small' || what === 'wrong')) return { what: what, v: v, n: null, store: true };
+  return { what: what, v: v, n: localN(set, what) };
+}
+function under(x) {                             // the small lines beneath a number: what stands behind it
+  if (x.what === 'wrong') return ['estimate for the whole store', x.n != null ? 'rests on ' + gnum(x.n) + ' wrongly passed test crops' : null];
+  if (x.store) return ['of real ' + (x.what === 'small' ? 'small ' : '') + 'cats in the store', x.n != null ? 'from ' + gnum(x.n) + ' test cats' : null];
+  return [x.n != null ? Math.round(x.v * x.n).toLocaleString() + ' of ' + gnum(x.n) : null];
+}
+function behind(x) {                            // the same, as one sentence for a hover
+  var u = under(x).filter(Boolean);
+  if (x.what === 'wrong') return 'An ' + u.join('; it ') + '.';
+  if (x.store) return 'A share ' + u.join(', estimated ') + '.';
+  return x.n != null ? 'Out of ' + gnum(x.n) + ' crops.' : null;
+}
+function range(x) { return x.ci ? 'Likely between ' + pct(x.ci[0]) + ' and ' + pct(x.ci[1]) + '.' : null; }
+function pick(src, from, cut) {                  // src: { sets: ... } or { row: ... }
+  var i, x;
+  for (i = 0; src && i < from.length; i++) {
+    x = src.sets ? fromSets(src.sets, from[i][0], cut, from[i][1]) : fromRow(src.row, from[i][0], cut, from[i][1]);
+    if (x) return x;
+  }
+  return null;
+}
+
+/* --- the plan and the runs, joined --- */
+function gateTrials() {
+  var G = DATA.gate || {}, by = {}, used = {}, groups = [];
+  (G.runs || []).forEach(function (r) { by[r.name] = r; });
+  function make(t, g) {
+    var run = by[t.name] || null, rec = (run && run.recipe) || {}, pr = (run && run.progress) || {}, rows = (run && run.rows) || [];
+    var o = { name: t.name, label: t.label || (t.name === 'final' ? 'Final run' : t.name === 'final_b' ? 'Chosen recipe, long run' : t.name), what: t.what || (t.name === 'final_b' ? 'The chosen recipe again, trained for many more passes, to see what long training does. Scored after every pass.' : ''), seedOf: t.seed_of || null, own: t.set || {}, shared: (g && g.base) || {},
+      run: run, rows: rows, rec: rec, pr: pr, passes: rec.stop_at || pr.passes || t.passes || null, last: rows.length ? rows[rows.length - 1] : null };
+    o.status = !run ? 'queued' : (run.done || pr.phase === 'done') ? 'done' : run.active && !G.offline ? 'running'
+      : (pr.phase === 'failed' || run.error || (G.search_log || []).some(function (l) { return l.indexOf(t.name + ' FAILED') >= 0; })) ? 'failed' : 'stopped';
+    o.side = o.rec.fold >= 0 || o.own.fold >= 0;  // a held-out fit: trained on part of the crops, never a candidate
+    used[t.name] = 1;
+    return o;
+  }
+  (G.rungs || []).forEach(function (g) {
+    var trials = (g.trials || []).map(function (t) { return make(t, g); });
+    var base = trials.filter(function (t) { return t.name === g.rung + '_base'; })[0] ||
+      trials.filter(function (t) { return trials.some(function (x) { return x.seedOf === t.name; }); })[0] || null;
+    var grp = { label: g.label || g.rung, what: g.what || '', trials: trials, base: base };
+    trials.forEach(function (t) { t.group = grp; t.family = !!base && (t === base || t.seedOf === base.name); });
+    groups.push(grp);
+  });
+  var rest = (G.runs || []).filter(function (r) { return !used[r.name]; }).map(function (r) { return make({ name: r.name }, null); });
+  if (rest.length) {
+    var other = { label: groups.length ? 'Other runs' : 'Runs', what: 'On the machine, but in no plan.', trials: rest, base: null };
+    rest.forEach(function (t) { t.group = other; t.family = false; });
+    groups.push(other);
+  }
+  return groups;
+}
+function everyTrial(groups) { var all = []; groups.forEach(function (g) { all = all.concat(g.trials); }); return all; }
+function rowAt(t, pass) { return t.rows.filter(function (r) { return r.epoch === pass; })[0] || null; }
+function colAt(t, col, pass) { var x = pick({ row: rowAt(t, pass) }, col.from, col.cut); return x ? x.v : null; }
+function repeats(g) {                            // the baseline and its repeats: how many, how many finished
+  var fam = g.base ? g.trials.filter(function (t) { return t.family; }) : [];
+  return { n: fam.length, done: fam.filter(function (t) { return t.status === 'done'; }) };
+}
+function noiseAt(g, col, pass) {                 // how far finished repeats of the baseline differ from each other
+  var v = repeats(g).done.map(function (t) { return colAt(t, col, pass); }).filter(function (x) { return x != null; });
+  return v.length < 2 ? null : Math.max.apply(null, v) - Math.min.apply(null, v);
+}
+function shapeOf(t) {                            // model size and input size: from the run, else from the plan
+  var b = (t.group && t.group.base && t.group.base.rec) || {};
+  return { model: t.rec.model || t.own.model || t.shared.model || b.model || null, res: t.rec.res || t.own.res || t.shared.res || b.res || null };
+}
+function speedFactor(sh) {                       // against the first cat gate, from model size alone
+  var sp = (DATA.gate || {}).speed, m = sp && sp.models ? sp.models[sh.model] : null;
+  return m == null || !sh.res || !sp.ref || !sp.ref.res ? null : m * Math.pow(sh.res / sp.ref.res, 2);
+}
+function passSeconds(t) {                        // measured, checking included
+  var sm = t.run && t.run.summary, v = t.rows.map(function (r) { return r.epoch_s; }).filter(function (x) { return x > 0; });
+  if (sm && sm.seconds_per_pass > 0) return sm.seconds_per_pass;
+  return v.length ? v.reduce(function (a, b) { return a + b; }, 0) / v.length : null;
+}
+function gatePace(all) {                         // a trial not yet run borrows a measured pace, scaled by model size
+  var unit = null;
+  all.forEach(function (t) { var sec = passSeconds(t); if (sec && unit == null) unit = sec / (speedFactor(shapeOf(t)) || 1); });
+  return function (t) { return passSeconds(t) || (unit == null ? null : unit * (speedFactor(shapeOf(t)) || 1)); };
+}
+function gateSince() {                           // seconds since the machine wrote what we show
+  var G = DATA.gate || {};
+  return G.collected_at ? Math.max(0, Date.now() / 1000 - G.collected_at) : 0;
+}
+function passOf(t) { return Math.min(t.pr.pass || t.rows.length + 1, t.passes || 1e9); }
+function gateLeft(t, pace) {                     // seconds until a running trial ends
+  var G = DATA.gate || {}, sec = pace(t), pass = passOf(t);
+  var stale = (G.now && t.pr.updated ? Math.max(0, G.now - t.pr.updated) : 0) + gateSince();
+  var cur = t.pr.phase === 'train' && t.pr.pass_left != null ? Math.max(0, t.pr.pass_left - stale) : null;
+  var after = t.passes ? Math.max(0, t.passes - pass) : null;
+  return { pass: cur, all: sec == null || after == null ? null : (cur != null ? cur : t.pr.phase === 'train' ? sec : 0) + after * sec };
+}
+function gtrack(t, big) {
+  var n = t.passes || 0, done = Math.min(t.rows.length, n), el = h('div', { class: 'track' + (big ? ' big' : ''), role: 'img', style: '--c: var(--s1)' }), i;
+  var spe = t.pr.steps && n ? t.pr.steps / n : null, cur = t.status === 'running' ? done + 1 : 0;
+  var w = t.pr.phase !== 'train' ? 100 : spe && t.pr.step != null ? 100 * (t.pr.step - done * spe) / spe : 0;
+  el.setAttribute('aria-label', done + ' of ' + n + ' passes finished');
+  if (n > (big ? TRACK_CELLS : 16)) return solidTrack(el, n, done, w, t.status === 'running');   // the table column is 116px
+  for (i = 1; i <= n; i++) {
+    var c = h('div', { class: 'cell' + (i <= done ? ' done' : i === cur ? ' cur' : '') });
+    if (i === cur) c.style.setProperty('--w', Math.max(3, Math.min(100, w)) + '%');
+    c.title = 'Pass ' + i + (i <= done ? ': finished' : i === cur ? ': in progress' : '');
+    el.appendChild(c);
+  }
+  return el;
+}
+
+/* --- gates to compare with: scored on this PC, or again on the machine --- */
+function gateRefs(all) {
+  var G = DATA.gate || {}, refs = [], seen = {}, sealed = [], runs = {};
+  all.forEach(function (t) { runs[t.name] = t; });
+  (((G.local || {}).baselines) || []).forEach(function (b) {
+    var o = { name: b.name, label: b.label || GREF[b.name] || b.name, note: b.note || '', sets: {} }, k;
+    for (k in b.sets || {}) o.sets[k] = b.sets[k];
+    seen[b.name] = o; refs.push(o);
+  });
+  (G.scores || []).forEach(function (one) {
+    var d = one.data || {}, sets = d.sets || {}, k, report = false;
+    for (k in sets) if (sets[k] && sets[k].at50 && sets[k].at50.kinds) report = true;
+    if (!report) return;                         // two reports compared with each other, not one gate's scores
+    var who = seen[one.name] ? one.name : seen[d.model] ? d.model : (d.model || d.run || one.name);
+    if (sets.sealed) {                           // the report made once, at the end
+      sealed.push({ known: !!seen[who], name: who, label: seen[who] ? seen[who].label : runs[who] ? runs[who].label : (d.label || GREF[who] || who), src: { sets: sets } });
+    } else if (seen[who]) {
+      for (k in sets) seen[who].sets[k] = sets[k];
+    } else if (!runs[who]) {
+      seen[who] = { name: who, label: d.label || GREF[who] || who, note: d.note || '', sets: sets }; refs.push(seen[who]);
+    }
+  });
+  function place(x) { return refs.indexOf(seen[x.name]); }
+  sealed = sealed.filter(function (x) { return x.known; }).sort(function (a, b) { return place(a) - place(b); })
+    .concat(sealed.filter(function (x) { return !x.known; }));   // the new gate last, as in the other tables
+  return { refs: refs, sealed: sealed };
+}
+
+/* --- 1. what is happening now --- */
+function gateNow(all, pace) {
+  var G = DATA.gate || {}, run = G.offline ? null : all.filter(function (t) { return t.status === 'running'; })[0];
+  if (!run) {
+    var su = G.setup || {}, nd = all.filter(function (t) { return t.status === 'done'; }).length, msg, more = null;
+    if (G.offline || G.collected_at == null) {
+      msg = G.offline || !G.problem ? 'No machine connected.' : 'No contact with the machine yet.';
+      more = G.collected_at ? 'The last picture of the training was taken ' + clock(G.collected_at * 1000).s + '.' +
+          (all.length ? ' ' + nd + ' of ' + all.length + ' trials had finished.' : '')
+        : G.local ? 'Training has not started. What is ready on this PC is listed below.' : 'Training has not started.';
+    } else if (!su.done) msg = 'Getting the machine ready: ' + ((su.lines || []).slice(-1)[0] || 'starting');
+    else if (all.some(function (t) { return t.status === 'queued'; })) msg = 'Nothing is training this minute. The next trial should start shortly.';
+    else msg = 'Nothing is training right now.' + (all.length ? ' ' + nd + ' of ' + all.length + ' trials finished.' : '');
+    return h('section', { class: 'card gate-now' }, h('div', { class: 'empty' }, msg, more ? [' ', more] : null));
+  }
+  var pr = run.pr, pass = passOf(run), lf = gateLeft(run, pace), idx = run.group.trials.indexOf(run) + 1;
+  var spe = pr.steps && run.passes ? pr.steps / run.passes : null;
+  var frac = spe && pr.step != null ? Math.max(0, Math.min(1, (pr.step - (pass - 1) * spe) / spe)) : null;
+  var where = pr.phase === 'score' ? 'checking this pass against the tests' : pr.phase === 'save' ? 'saving the model'
+    : frac != null ? Math.round(frac * 100) + '% through this pass' : 'starting';
+  return h('section', { class: 'card gate-now' },
+    h('div', { class: 'now' },
+      h('div', null,
+        h('div', { class: 'live' }, h('i'), 'Training now'),
+        h('div', { class: 'who' }, run.label),
+        h('p', { class: 'what' }, 'Trial ' + idx + ' of ' + run.group.trials.length + '. ' + run.what)),
+      h('div', null,
+        h('div', { class: 'epoch-line' },
+          h('b', { class: 'num' }, 'Pass ' + pass + (run.passes ? ' of ' + run.passes : '')), h('span', null, where)),
+        gtrack(run, true),
+        h('div', { class: 'facts' },
+          h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Left in this pass'),
+            h('div', { class: 'v num' }, lf.pass != null ? dur(lf.pass) : '–'),
+            h('div', { class: 'n' }, pr.phase === 'train' ? '' : 'being checked')),
+          h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Speed'),
+            h('div', { class: 'v num' }, pr.img_s ? Math.round(pr.img_s) + ' crops/s' : '–'),
+            h('div', { class: 'n' }, pr.n_train ? gnum(pr.n_train) + ' crops a pass' : '')),
+          h('div', { class: 'fact' }, h('div', { class: 'k' }, 'This trial ends'),
+            h('div', { class: 'v num' }, lf.all != null ? '≈ ' + clock(Date.now() + lf.all * 1000).t : '–'),
+            h('div', { class: 'n' }, lf.all != null ? left(lf.all) : 'needs one finished pass'))))));
+}
+
+/* --- 2. the trials, one row each --- */
+function gateTable(groups, refs, chosen) {
+  if (!groups.length && !refs.length) return null;
+  var G = DATA.gate || {}, card = h('section', { class: 'card', id: 'gate-trials' }), trials = everyTrial(groups);
+  /* the store column is shown only when some gate has a number for it: no cat test carries store weights today */
+  var cols = GCOLS.filter(function (c) {
+    return c.g !== 'wrong' || refs.some(function (r) { return pick({ sets: r.sets }, c.from, c.cut); }) ||
+      trials.some(function (t) { return pick({ row: t.last }, c.from, c.cut); });
+  });
+  function split(i) { return i === 0 || cols[i - 1].g !== cols[i].g; }   // a line where a group of columns begins
+  var head = h('thead', null,
+    h('tr', null, h('th', { rowspan: 2 }, 'Trial'), h('th', { rowspan: 2, class: 'prog' }, 'Progress'),
+      h('th', { colspan: cols.filter(function (c) { return c.g === 'kept'; }).length, class: 'grp split' }, 'Real cats kept'),
+      cols.filter(function (c) { return c.g === 'wrong'; }).map(function (c) { return h('th', { rowspan: 2, class: 'lone split', title: c.say }, c.name); }),
+      h('th', { colspan: cols.filter(function (c) { return !c.g; }).length, class: 'grp split' }, 'Let through as a cat, at the cut that keeps ' + GKEEP + ' of cats')),
+    h('tr', null, cols.map(function (c, i) { return c.g === 'wrong' ? null : h('th', { title: c.say, class: split(i) ? 'split' : null }, c.name, c.sub ? h('small', null, c.sub) : null); })));
+  var table = h('table', { class: 'gt' }, head);
+  function cells(src, note) {
+    return cols.map(function (c, i) {
+      var x = pick(src, c.from, c.cut), cls = 'v num' + (split(i) ? ' split' : '');
+      if (!x) return h('td', { class: cls + ' dim' }, h('b', null, '–'));
+      return h('td', { class: cls, title: [behind(x), range(x)].filter(Boolean).join(' ') || null }, h('b', null, pct(x.v)), note ? note(c, x.v) : null);
+    });
+  }
+  function group(title, what) {
+    return h('tr', { class: 'group' }, h('td', { colspan: 2 + cols.length }, h('b', null, title), what));
+  }
+  if (refs.length) {
+    var tb = h('tbody', null, group(refs.length > 1 ? 'Gates that exist today' : 'The gate that exists today', 'For comparison, on the same test crops.'));
+    refs.forEach(function (r) {
+      tb.appendChild(h('tr', { class: 'ref' }, h('td', { class: 'nm', colspan: 2, title: r.note || null }, h('b', null, r.label)), cells({ sets: r.sets }, null)));
+    });
+    table.appendChild(tb);
+  }
+  var measured = null, fam = null;
+  groups.forEach(function (g) {
+    var body = h('tbody', null, group(g.label, g.what)), rp = repeats(g);
+    if (g.base && !fam) { fam = rp; measured = rp.done.length >= 2 ? g : null; }
+    g.trials.forEach(function (t) {
+      var pass = t.last ? t.last.epoch : null, sel = chosen && chosen.name === t.name;
+      var say = t.status === 'running' ? 'Running · pass ' + passOf(t) + (t.passes ? ' of ' + t.passes : '')
+        : t.status === 'done' ? 'Finished' : STATUS[t.status];
+      function delta(c, v) {
+        if (!g.base || t.family || rowAt(g.base, pass) == null) return null;
+        var b = colAt(g.base, c, pass), nz = noiseAt(g, c, pass);
+        if (b == null || nz == null || Math.abs(v - b) <= nz || pts(v - b) === '0.0') return null;
+        var good = c.up ? v > b : v < b;
+        return h('span', { class: good ? 'better' : 'worse',
+          title: pts(v - b) + ' points ' + (v > b ? 'higher' : 'lower') + ' than the baseline after pass ' + pass + ' (' + pct(b) + '). Repeats of the baseline differ by ' + pts(nz) + ' points.' },
+          (v > b ? '▲ ' : '▼ ') + pts(v - b));
+      }
+      function choose(ev) {
+        if (ev.type === 'keydown' && ev.key !== 'Enter' && ev.key !== ' ') return;
+        ev.preventDefault();
+        state.gsel = state.gsel === t.name ? null : t.name; render();
+        if (ev.type === 'keydown') focusRun(t.name);
+      }
+      body.appendChild(h('tr', { class: 'pick' + (sel ? ' is-sel' : ''), tabindex: '0', 'data-run': t.name, 'aria-selected': String(!!sel), onclick: choose, onkeydown: choose },
+        h('td', { class: 'nm' }, h('b', null, t.label), t.what ? h('span', null, t.what) : null),
+        h('td', { class: 'prog' },
+          h('div', { class: 'chip', title: t.status === 'failed' && t.run.error ? t.run.error : null }, mark(t.status), say),
+          t.passes && t.status !== 'queued' ? gtrack(t) : null,
+          pass != null && t.status !== 'done' ? h('small', null, 'numbers after pass ' + pass) : null),
+        cells({ row: t.last }, pass == null ? null : delta)));
+    });
+    table.appendChild(body);
+  });
+  if (!groups.length) table.appendChild(h('tbody', null, h('tr', null, h('td', { colspan: 2 + cols.length, class: 'nm' }, h('span', null,
+    G.collected_at ? 'No trials are planned on the machine yet.' : 'No trials yet. They appear here when the machine starts.')))));
+  add(card, [
+    h('header', null, h('div', null, h('h2', null, 'Trials'),
+      h('p', { class: 'sub' }, 'Each trial changes one thing. The numbers are from the working half of the frozen tests, after the trial\'s last finished pass.'))),
+    h('div', { class: 'scroll' }, table),
+    h('p', { class: 'note' }, 'Kept: higher is better. Let through: lower is better.' + (groups.length ? ' Click a trial to see it pass by pass and test by test below.' : ''))]);
+  /* how far "cats kept" can be trusted: the widest likely range among the gates scored, and the cats behind it */
+  var half = 0, eff = null, weighted = false;
+  refs.map(function (r) { return r.sets; }).concat(trials.map(function (t) { return (t.run && t.run.scores && t.run.scores.sets) || {}; })).forEach(function (sets) {
+    var c = ((sets || {}).dev || {}).at50;
+    if (!c || !c.cats_kept_ci || !c.cats_n_eff) return;
+    half = Math.max(half, (c.cats_kept_ci[1] - c.cats_kept_ci[0]) / 2); eff = eff == null ? c.cats_n_eff : Math.min(eff, c.cats_n_eff);
+    if (c.cats_basis === 'store') weighted = true;
+  });
+  var tail = [];
+  if (eff) tail.push(h('p', { class: 'note' }, 'Cats kept is steady only to about plus or minus ' + Math.max(1, Math.round(half * 100)) + ' points on this test (' +
+    (weighted ? 'about ' + (eff >= 20 ? Math.round(eff / 10) * 10 : Math.round(eff)) + ' effective cats' : gnum(Math.round(eff)) + ' cats in the working half') +
+    '), so small differences in that column are not findings.'));
+  var said = {};
+  refs.forEach(function (r) { if (r.note) (said[r.note] = said[r.note] || []).push(r.label); });
+  Object.keys(said).forEach(function (n) {
+    tail.push(h('p', { class: 'note' }, (said[n].length === refs.length && refs.length > 1 ? 'Gates that exist today' : said[n].join(', ')) + ': ' + n));
+  });
+  if (fam && fam.n > 1) {
+    if (measured) {
+      card.appendChild(h('p', { class: 'note' }, h('span', { class: 'better' }, '▲▼'), ' better and ', h('span', { class: 'worse' }, '▲▼'),
+        ' worse than the baseline, by more than the ' + fam.done.length + ' finished runs of the baseline differ from each other. No mark: within that noise.'));
+      add(card, tail); tail = [];
+      var last = measured.base.last ? measured.base.last.epoch : null, nb = h('tbody');
+      cols.forEach(function (c) {
+        var nz = noiseAt(measured, c, last);
+        nb.appendChild(h('tr', null, h('td', null, c.full || c.name), h('td', null, nz == null ? '–' : pts(nz) + ' points')));
+      });
+      card.appendChild(h('details', null, h('summary', null, 'Show how much the runs of the baseline differ'),
+        h('div', { class: 'scroll' }, h('table', { style: 'max-width: 440px' }, h('thead', null, h('tr', null, h('th', null, 'Number'), h('th', null, 'Highest minus lowest'))), nb))));
+    } else {
+      card.appendChild(h('p', { class: 'note' }, 'No better or worse marks yet: the noise is not measured. That needs two finished runs of the baseline; ' +
+        fam.done.length + ' of ' + fam.n + ' have finished.'));
+    }
+  }
+  add(card, tail);
+  return card;
+}
+
+/* --- 3. one trial, pass by pass --- */
+function mini(name, say, lines, maxE, share) {
+  var W = 340, H = 190, L = 46, R = 46, T = 12, B = 30, k = share ? 100 : 1, vals = [];
+  lines.forEach(function (ln) { ln.pts.forEach(function (p) { vals.push(p.v * k); }); });
+  var box = h('div', { class: 'mini' }, h('h3', null, name), h('p', null, say));
+  if (!vals.length) { box.appendChild(h('div', { class: 'empty' }, 'No finished pass yet.')); return box; }
+  var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+  if (share) { if (hi - lo < 2) { lo -= 1; hi += 1; } lo = Math.max(0, lo); hi = Math.min(100, hi); }
+  else if (hi - lo < 1e-6) { lo -= 0.01; hi += 0.01; }
+  var nt = niceTicks(lo, hi), y0 = nt.ticks[0], y1 = nt.ticks[nt.ticks.length - 1], dec = Math.max(0, -Math.floor(Math.log10(nt.step) + 1e-9));
+  function fmt(v) { return share ? v.toFixed(1) + '%' : v.toFixed(Math.max(dec, 3)); }
+  function X(e) { return L + (maxE <= 1 ? 0.5 : (e - 1) / (maxE - 1)) * (W - L - R); }
+  function Y(v) { return T + (1 - (v - y0) / (y1 - y0)) * (H - T - B); }
+  var svg = s('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': name + ' after each pass' }), e;
+  nt.ticks.forEach(function (t) {
+    svg.appendChild(s('line', { x1: L, x2: W - R, y1: Y(t), y2: Y(t), stroke: t === y0 ? 'var(--axis)' : 'var(--grid)', 'stroke-width': 1 }));
+    svg.appendChild(s('text', { x: L - 8, y: Y(t) + 4, 'text-anchor': 'end' }, t.toFixed(dec) + (share ? '%' : '')));
+  });
+  for (e = 1; e <= maxE; e++) if (maxE <= 12 || e === 1 || e % 2 === 0) svg.appendChild(s('text', { x: X(e), y: H - 9, 'text-anchor': 'middle' }, e));
+  lines.forEach(function (ln) {
+    var d = ln.pts.map(function (p, i) { return (i ? 'L' : 'M') + X(p.e).toFixed(1) + ' ' + Y(p.v * k).toFixed(1); }).join(' ');
+    if (ln.pts.length > 1) svg.appendChild(s('path', { d: d, fill: 'none', stroke: ln.c, 'stroke-width': ln.main ? 2 : 1.5, 'stroke-dasharray': ln.main ? null : '4 4', 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    ln.pts.forEach(function (p) {
+      svg.appendChild(s('circle', { cx: X(p.e), cy: Y(p.v * k), r: ln.main ? 4 : 2.5, fill: ln.c, stroke: 'var(--card)', 'stroke-width': ln.main ? 2 : 0 },
+        s('title', null, ln.label + ', pass ' + p.e + ': ' + fmt(p.v * k))));
+    });
+    var end = ln.pts[ln.pts.length - 1];
+    if (ln.main && end) svg.appendChild(s('text', { x: X(end.e) + 9, y: Y(end.v * k) + 4, class: 'endv' }, share ? (end.v * k).toFixed(1) + '%' : (end.v * k).toFixed(3)));
+  });
+  box.appendChild(h('div', { class: 'plot' }, svg));
+  return box;
+}
+function gateCurves(groups, chosen) {
+  var t = chosen;
+  if (!t) return null;
+  var base = t.group.base && t.group.base !== t && t.group.base.rows.length ? t.group.base : null;
+  var maxE = Math.max(t.passes || 1, t.rows.length, 1);
+  function line(tr, key, main) {
+    return { label: tr.label, main: main, c: main ? 'var(--s1)' : 'var(--ink-3)',
+      pts: tr.rows.map(function (r) { var v = typeof key === 'function' ? key(r) : r[key]; return v == null ? null : { e: r.epoch, v: v }; }).filter(Boolean) };
+  }
+  function pair(key) { return (base ? [line(base, key, false)] : []).concat([line(t, key, true)]); }
+  var card = h('section', { class: 'card', id: 'gate-curves' },
+    h('header', null, h('div', null, h('h2', null, 'Pass by pass: ' + t.label), h('p', { class: 'sub' }, t.what)),
+      h('div', { class: 'chip' }, mark(t.status), STATUS[t.status] + (t.status === 'running' ? ' · pass ' + passOf(t) + (t.passes ? ' of ' + t.passes : '') : ''))));
+  if (t.status === 'failed') card.appendChild(h('p', { class: 'failed-line' }, 'This trial failed' + (t.run.error ? ': ' + t.run.error : '.')));
+  if (!t.rows.length) {
+    card.appendChild(h('p', { class: 'empty' }, t.status === 'queued' ? 'This trial has not started.' : t.status === 'failed' ? 'It finished no pass.'
+      : 'No finished pass yet. The first point appears when the first pass has been checked against the tests.'));
+    return card;
+  }
+  if (base) card.appendChild(h('div', { class: 'legend' }, h('span', { style: '--c: var(--s1)' }, h('i'), t.label), h('span', { style: '--c: var(--ink-3)' }, h('i'), 'Baseline')));
+  card.appendChild(h('div', { class: 'minis' },
+    mini('Training loss', 'How wrong the gate still is on the crops it learns from. It should fall.', pair('train_loss'), maxE, false),
+    mini('Cats kept', 'Share of real cats kept, working half of the tests. Higher is better.', pair('dev_50_cats'), maxE, true),
+    mini('Dogs let through', 'Share of dogs passed as cats, working half of the tests, at the cut that keeps ' + GKEEP + ' of cats. Lower is better.', pair('dev_eq_dog'), maxE, true)));
+  return card;
+}
+
+/* --- 4. the frozen tests, one test at a time --- */
+function gateTests(groups, rf, chosen, picked) {
+  var G = DATA.gate || {}, all = everyTrial(groups), tests = (((G.local || {}).tests) || {}).sets || {};
+  var cols = rf.refs.map(function (r) { return { label: r.label, sub: 'exists today', src: { sets: r.sets } }; }), t = picked && chosen && chosen.last ? chosen : null, why = 'selected';
+  if (!t) {                                      // the best so far: fewest not-cats let through, each kind counted once
+    var bestV = null;
+    all.forEach(function (x) {
+      if (x.status !== 'done' || !x.last || x.side) return;
+      var v = x.last.dev_eq_macro != null ? x.last.dev_eq_macro : x.last.dev_eq_passed;
+      if (v != null && (bestV == null || v < bestV)) { bestV = v; t = x; }
+    });
+    why = 'best trial so far';
+  }
+  if (t) {
+    var whole = t.status === 'done' && t.run.scores && t.run.scores.sets;
+    cols.push({ label: t.label, sub: why + (whole ? '' : ', after pass ' + t.last.epoch + (t.passes ? ' of ' + t.passes : '')), src: whole ? { sets: t.run.scores.sets } : { row: t.last }, mine: true });
+  }
+  if (!cols.length && !rf.sealed.length) return null;
+  function has(set) {
+    return cols.some(function (c) { return c.src.sets ? !!c.src.sets[set] : (c.src.row[set + '_50_cats'] != null || c.src.row[set + '_50_passed'] != null); });
+  }
+  var names = GSETS.filter(has), k;
+  for (k in tests) if (names.indexOf(k) < 0 && has(k)) names.push(k);
+  if (rf.sealed.length) names.push('sealed');
+  if (!names.length) return null;
+  var set = names.indexOf(state.gset) >= 0 ? state.gset : names[0], info = tests[set] || {};
+  function nameOf(x) { return x === 'sealed' ? GTEST.sealed : (tests[x] || {}).label || GTEST[x] || x; }
+  if (set === 'sealed') {
+    cols = rf.sealed.map(function (r) { return { label: r.label, sub: 'sealed half', src: r.src }; });
+    info = { what: 'The half of every test that no trial was compared on. Opened once, for the final gate.' };
+  }
+  var tabs = h('div', { class: 'tabs', role: 'group', 'aria-label': 'Which test' }, names.map(function (x) {
+    return h('button', { type: 'button', 'aria-pressed': String(x === set), onclick: function () { state.gset = x; render(); } }, nameOf(x));
+  }));
+
+  var rows = [{ say: 'Cats kept', on: 'gate at least half sure', what: 'cats', cut: '50', up: true },
+              { say: 'Small cats kept', on: 'box of 64 pixels or less', what: 'small', cut: '50', up: true },
+              { say: 'Not cats among what the gate counts', on: 'gate at least half sure', what: 'wrong', cut: '50' }], kinds = {}, weighted = false;
+  cols.forEach(function (c) {
+    if (c.src.sets) { var one = c.src.sets[set] || {}, kk; for (kk in ((one.at_eq || {}).kinds || {})) kinds[kk] = 1; }
+    else GORDER.forEach(function (kk) { if (c.src.row[set + '_eq_' + kk] != null) kinds[kk] = 1; });
+  });
+  GORDER.concat(Object.keys(kinds).filter(function (x) { return GORDER.indexOf(x) < 0; })).forEach(function (kk) {
+    if (kinds[kk]) rows.push({ say: (GKIND[kk] || kk) + ' let through', on: 'keeping ' + GKEEP + ' of cats', what: kk, cut: 'eq' });
+  });
+  var head = h('tr', null, h('th', null, ''));
+  cols.forEach(function (c) { head.appendChild(h('th', null, c.label, h('small', null, c.sub))); });
+  var body = h('tbody');
+  rows.forEach(function (row) {
+    var vals = cols.map(function (c) { return pick(c.src, [[set, row.what]], row.cut); });
+    var nums = vals.filter(Boolean).map(function (x) { return x.v; });
+    if (!nums.length) return;                    // a row no gate has a number for is left out, not shown empty
+    var best = row.up ? Math.max.apply(null, nums) : Math.min.apply(null, nums);
+    var tr = h('tr', null, h('td', null, row.say, h('small', null, row.on)));
+    if (row.what === 'wrong') weighted = true;
+    vals.forEach(function (x, i) {
+      if (!x) { tr.appendChild(h('td', null, '–')); return; }
+      var other = pick(cols[i].src, [[set, row.what]], row.cut === 'eq' ? '50' : 'eq'), tip = [range(x)];
+      if (other) tip.push((row.cut === 'eq' ? 'With the gate at least half sure: ' : 'At the cut that keeps ' + GKEEP + ' of cats: ') + pct(other.v) + '.');
+      tr.appendChild(h('td', { class: nums.length > 1 && x.v === best ? 'best' : null, title: tip.filter(Boolean).join(' ') || null }, pct(x.v),
+        under(x).map(function (line) { return line ? h('small', null, line) : null; })));
+    });
+    body.appendChild(tr);
+  });
+  var apart = cols.map(function (c) { var one = c.src.sets && c.src.sets[set]; return one && one.at_eq && one.at_eq.disputed ? one : null; });
+  if (apart.some(Boolean)) {
+    [['Disputed, labelled a cat: kept', 'cats_kept', 'n_cat', 'at50'], ['Disputed, labelled not a cat: let through', 'not_cats_passed', 'n_not_cat', 'at_eq']].forEach(function (d) {
+      var tr = h('tr', null, h('td', { class: 'apart' }, d[0], h('small', null, 'left out of the numbers above')));
+      apart.forEach(function (one) {
+        var x = one && one[d[3]].disputed, v = x ? x[d[1]] : null;
+        tr.appendChild(h('td', { class: 'apart' }, v == null ? '–' : pct(v), v == null ? null : h('small', null, Math.round(v * x[d[2]]) + ' of ' + x[d[2]])));
+      });
+      body.appendChild(tr);
+    });
+  }
+  var card = h('section', { class: 'card', id: 'gate-tests' },
+    h('header', null, h('div', null, h('h2', null, 'Frozen tests'),
+      h('p', { class: 'sub' }, 'Crops set aside before training; no gate learns from them. Each column is one gate. The best value in a row is bright.')), tabs),
+    body.childNodes.length ? h('div', { class: 'scroll' }, h('table', { class: 'cmp' }, h('thead', null, head), body))
+      : h('p', { class: 'empty' }, 'No numbers for this test yet.'),
+    info.what ? h('p', { class: 'setsay' }, h('b', null, nameOf(set) + '. '), info.what) : null,
+    h('p', { class: 'note' }, 'Kept: higher is better. Let through: lower is better, and compared at the cut where each gate keeps ' + GKEEP + ' of the cats, so no gate looks good just by dropping cats. ' +
+      'The small line is the count behind each number: with a few dozen crops, a share moves by several points by chance. Hover a number for its likely range.'));
+  if (weighted) card.appendChild(h('p', { class: 'note' }, 'The numbers about the whole store are estimates: each test box is weighted by how many boxes of the store it stands for.'));
+  if (apart.some(Boolean)) card.appendChild(h('p', { class: 'note' }, 'Disputed: crops whose label is in doubt. They are shown apart and count in no other number.'));
+  if (!rf.sealed.length) card.appendChild(h('p', { class: 'note' }, 'These numbers are from the working half of each test. The sealed half is opened once, at the end, for the final gate.'));
+  return card;
+}
+
+/* --- 5. how long a pass over the store would take here --- */
+function gateSpeed(all) {
+  var G = DATA.gate || {}, sp = G.speed, by = {}, order = [];
+  if (!sp || !sp.ref) return null;
+  all.forEach(function (t) {
+    var sh = shapeOf(t), f = speedFactor(sh), key = sh.model + '@' + sh.res;
+    if (f == null) return;
+    if (!by[key]) { by[key] = { sh: sh, f: f, who: [] }; order.push(key); }
+    by[key].who.push(t.label);
+  });
+  if (!order.length) return null;
+  /* hours are shown only when a pass of a cat gate over the store was timed on this PC and written down
+     (gate_local.json, "speed"); until then only how the gates compare with the first one */
+  var timed = (G.local || {}).speed || null, tf = timed && timed.hours > 0 ? speedFactor({ model: timed.model || sp.ref.model, res: timed.res || sp.ref.res }) : null;
+  var unit = tf ? timed.hours / tf : null, mid = tf || 1;      // hours of a gate the size of the first one; where the white line stands
+  order.sort(function (a, b) { return by[a].f - by[b].f; });
+  var top = Math.max.apply(null, order.map(function (k) { return by[k].f; }).concat([mid])) * 1.04, body = h('tbody');
+  order.forEach(function (k) {
+    var x = by[k], ratio = x.f / mid, hrs = unit == null ? null : unit * x.f;
+    var flag = ratio > 1.1 ? h('span', { class: 'worse' }, ratio.toFixed(1) + '× longer') : ratio < 0.9 ? h('span', { class: 'better' }, (1 / ratio).toFixed(1) + '× shorter') : 'about the same';
+    body.appendChild(h('tr', null,
+      h('td', { title: x.sh.model }, GSIZE[x.sh.model] || x.sh.model, h('small', null, 'crops at ' + x.sh.res + ' pixels')),
+      h('td', { class: 'l', title: x.who.join(', ') }, x.who.length > 2 ? x.who[0] + ' and ' + (x.who.length - 1) + ' more' : x.who.join(', ')),
+      h('td', { class: 'sb' }, h('div', { class: 'sbar', role: 'img', 'aria-label': ratio.toFixed(2) + ' times the ' + (unit == null ? 'first gate' : 'timed pass') },
+        h('i', { style: '--w:' + (100 * x.f / top).toFixed(1) + '%' + (ratio > 1.1 ? ';background: var(--warn)' : '') }), h('u', { style: '--l:' + (100 * mid / top).toFixed(1) + '%' }))),
+      hrs == null ? null : h('td', { class: 'num' }, '≈ ' + (hrs < 10 ? hrs.toFixed(1) : Math.round(hrs)) + ' h'),
+      h('td', null, flag)));
+  });
+  return h('section', { class: 'card', id: 'gate-speed' },
+    h('header', null, h('div', null, h('h2', null, 'Speed on this PC'),
+      h('p', { class: 'sub' }, 'Roughly how long one pass over the whole store would take with each kind of gate tried here' + (unit == null ? ', against the first cat gate.' : '.')))),
+    h('div', { class: 'scroll' }, h('table', { class: 'cmp' }, h('thead', null, h('tr', null, h('th', null, 'Gate'), h('th', { class: 'l' }, 'Tried in'), h('th', null, ''),
+      unit == null ? null : h('th', null, 'One pass over the store'), h('th', null, unit == null ? 'Against the first gate' : 'Against ' + Math.round(timed.hours) + ' h'))), body)),
+    h('p', { class: 'note' }, unit == null
+      ? 'An estimate from the size of the model, not a timing. The white line is the first cat gate. No pass of a cat gate over the store has been timed, so there are no hours here. A new gate is timed on this PC before any switch.'
+      : 'An estimate from the size of the model, not a timing. The white line is ' + (timed.label || 'the pass that was timed') + ': ' + timed.hours + ' h measured' +
+        (timed.boxes ? ' for ' + (timed.boxes / 1e6).toFixed(1) + ' million boxes' : '') + '. A new gate is timed on this PC before any switch.'));
+}
+
+/* --- 6. what the gate machine costs --- */
+function gateCost(all, pace) {
+  var G = DATA.gate || {}, m = G.machine || {};
+  if (!G.collected_at || !m.up_since) return null;
+  var fresh = !G.offline && !G.problem && gateSince() < 300, ref = fresh ? Date.now() / 1000 : G.collected_at;
+  var since = m.up_since + (G.now ? G.collected_at - G.now : 0), up = Math.max(0, ref - since);
+  var price = setting('gate_price'), limit = setting('gate_limit'), left = 0, waiting = 0;
+  all.forEach(function (t) {
+    var sec;
+    if (G.offline) return;                       // no machine: nothing more will run on it
+    if (t.status === 'queued') { waiting += 1; sec = pace(t); left = left == null || sec == null || !t.passes ? null : left + sec * t.passes; }
+    else if (t.status === 'running') { waiting += 1; sec = gateLeft(t, pace).all; left = left == null || sec == null ? null : left + sec; }
+  });
+  function cost(sec) { return sec == null || price == null ? null : sec / 3600 * price; }
+  var spent = cost(up), more = cost(left);
+  var facts = [
+    h('div', { class: 'fact' }, h('div', { class: 'k' }, G.offline ? 'Machine was on for' : 'Machine on for'), h('div', { class: 'v num' }, dur(up)),
+      h('div', { class: 'n' }, 'since ' + clock(since * 1000).s)),
+    h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Spent so far'), h('div', { class: 'v num' }, usd(spent)),
+      h('div', { class: 'n' }, price == null ? 'enter the price per hour' : '')),
+    G.offline ? null : h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Left to run'),
+      h('div', { class: 'v num' }, !waiting ? 'nothing' : left == null ? 'not measured yet' : '≈ ' + dur(left)),
+      h('div', { class: 'n' }, !waiting ? 'no trial is waiting' : left == null ? 'needs one finished pass'
+        : waiting + (waiting === 1 ? ' trial' : ' trials') + ' to go' + (more != null ? ' · about ' + usd(more) : '')))];
+  if (limit != null) {
+    var room = spent == null ? null : limit - spent - (more || 0);
+    facts.push(h('div', { class: 'fact' }, h('div', { class: 'k' }, room == null || room >= 0 ? 'Room under the limit' : 'Over the limit by'),
+      h('div', { class: 'v num' }, room == null ? '–' : usd(Math.abs(room))),
+      h('div', { class: 'n ' + (room == null ? '' : room >= 0 ? 'ok' : 'over') }, room == null ? '' : left == null && waiting ? 'before what is left to run' : room >= 0 ? 'the plan fits' : 'the plan does not fit')));
+  }
+  var card = h('section', { class: 'card', id: 'gate-cost' },
+    h('header', null,
+      h('div', null, h('h2', null, 'Cost'),
+        h('p', { class: 'sub' }, G.offline ? 'The gate machine, counted from when it started until the last picture, ' + clock(G.collected_at * 1000).s + '.'
+          : 'The gate machine. It charges for every hour it is on, training or not.')),
+      h('div', { class: 'fields' },
+        field('Price', 'gate_price', { min: 0, max: 1000, step: 0.001, before: '$', after: 'per hour', empty: 'none' }),
+        field('Spending limit', 'gate_limit', { min: 0, max: 1000000, step: 1, before: '$', empty: 'none' }))),
+    h('div', { class: 'money' }, facts));
+  if (waiting && left != null) card.appendChild(h('p', { class: 'note' }, '"Left to run" is rough: the trials still in the plan, at the pace measured so far, scaled by model size. Time between trials is not in it.'));
+  if (state.saveNote) card.appendChild(h('p', { class: 'note' }, state.saveNote));
+  return card;
+}
+
+/* --- 7. what this PC prepared --- */
+function gatePrepared() {
+  var L = (DATA.gate || {}).local;
+  if (!L) return h('section', { class: 'card', id: 'gate-local' }, h('header', null, h('h2', null, 'Prepared on this PC')),
+    h('p', { class: 'empty' }, 'The tests and the training set are not built yet.'));
+  var tests = L.tests || {}, pack = L.pack || null, left = h('div'), right = h('div');
+  function total(o) { var n = 0, k; for (k in o || {}) if (typeof o[k] === 'number') n += o[k]; return n; }
+  function mix(o) { return GORDER.concat(Object.keys(o || {})).filter(function (k, i, a) { return k !== 'cat' && a.indexOf(k) === i && o[k] != null; })
+    .map(function (k) { return (GKIND[k] || k).toLowerCase() + ' ' + gnum(o[k]); }).join(', '); }
+  function half(o, span) {
+    if (!o) return h('td', { colspan: span || null }, '–');
+    return h('td', { colspan: span || null, title: mix(o) }, gnum(total(o)), h('small', null, gnum(o.cat || 0) + ' cats' + (span ? ' · not split in two' : '')));
+  }
+  function list(title, o, name, count, first) {  // rows in the order of `first`, then whatever else the file holds
+    var b = h('tbody');
+    (first || []).concat(Object.keys(o || {})).filter(function (k, i, a) { return o && o[k] != null && a.indexOf(k) === i; })
+      .forEach(function (kk) { b.appendChild(h('tr', null, h('td', null, name(kk, o[kk])), h('td', null, gnum(count(o[kk]))))); });
+    return b.childNodes.length ? h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, title), h('th', null, 'Crops'))), b)) : null;
+  }
+  if (tests.sets) {
+    var tb = h('tbody'), k;
+    for (k in tests.sets) {
+      var one = tests.sets[k] || {};
+      tb.appendChild(h('tr', null, h('td', { title: one.what || null }, one.label || GTEST[k] || k), one.dev || one.sealed ? [half(one.dev), half(one.sealed)] : half(one.continuity, 2)));
+    }
+    add(left, [h('h3', null, 'Frozen tests', h('small', null, tests.name || '')),
+      h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, 'Test'), h('th', null, 'Working half'), h('th', null, 'Sealed half'))), tb)),
+      h('p', { class: 'note' }, 'Crops in each half. Trials are compared on the working half; the sealed half waits for the final gate. Hover a count for what it is made of.')]);
+  } else add(left, [h('h3', null, 'Frozen tests'), h('p', { class: 'empty' }, 'Not built yet.')]);
+  if (pack) {
+    add(right, [h('h3', null, 'Training set', h('small', null, pack.name || '')),
+      h('div', { class: 'facts' },
+        h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Crops'), h('div', { class: 'v num' }, gnum(pack.rows)),
+          h('div', { class: 'n' }, pack.size_gib != null ? pack.size_gib + ' GB' : '')),
+        h('div', { class: 'fact' }, h('div', { class: 'k' }, 'To learn from'), h('div', { class: 'v num' }, pack.train ? gnum(total(pack.train)) : '–'),
+          h('div', { class: 'n' }, pack.train ? gnum(pack.train.cat || 0) + ' cats' : '')),
+        h('div', { class: 'fact' }, h('div', { class: 'k' }, 'Kept aside as a check'), h('div', { class: 'v num' }, pack.val ? gnum(total(pack.val)) : '–'),
+          h('div', { class: 'n' }, pack.val ? gnum(pack.val.cat || 0) + ' cats' : ''))),
+      /* a part is written either as a count or as { label, rows } */
+      list('Where the crops come from', pack.parts, function (k, v) { return (v && v.label) || GPART[k] || k; }, function (v) { return typeof v === 'number' ? v : v && v.rows; }, Object.keys(GPART)),
+      list('What the crops show', pack.kinds, function (k) { return GKIND[k] || k; }, function (v) { return v; }, ['cat'].concat(GORDER))]);
+  } else add(right, [h('h3', null, 'Training set'), h('p', { class: 'empty' }, 'Not built yet.')]);
+  var built = L.built ? new Date(L.built + 'T12:00:00') : null;
+  return h('section', { class: 'card', id: 'gate-local' },
+    h('header', null, h('div', null, h('h2', null, 'Prepared on this PC'),
+      h('p', { class: 'sub' }, 'What the gate learns from and what it is tested on' + (built && !isNaN(built) ? ', built ' + built.toLocaleDateString([], { day: 'numeric', month: 'long', year: 'numeric' }) : '') + '.'))),
+    h('div', { class: 'prep' }, left, right));
+}
+
+/* --- 8. the machine's own lines --- */
+function gateMachine() {
+  var G = DATA.gate || {}, m = G.machine || {}, su = G.setup || {};
+  if (!G.collected_at) return null;
+  var bits = [];
+  if (m.gpu_name) bits.push(m.gpu_name.replace('NVIDIA GeForce ', ''));
+  if (m.gpu_util != null && !G.offline) bits.push('working ' + Math.round(m.gpu_util) + '%');
+  if (m.mem_total && !G.offline) bits.push('memory ' + (m.mem_used / 1024).toFixed(1) + ' of ' + (m.mem_total / 1024).toFixed(0) + ' GB');
+  if (m.disk_total) bits.push('disk ' + Math.round(m.disk_used / 1e9) + ' of ' + Math.round(m.disk_total / 1e9) + ' GB');
+  var b = (G.backup || []).slice(-1)[0] || '', bm = /(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) sent (\d+), failed (\d+)/.exec(b);
+  var bt = bm ? Date.parse(bm[1].replace(' ', 'T') + 'Z') : null;
+  var lines = [
+    bits.length ? h('div', null, h('b', null, 'Machine: '), bits.join(' · ')) : null,
+    h('div', null, h('b', null, 'Setup: '), su.done ? 'finished' : ((su.lines || []).slice(-1)[0] || 'not started')),
+    h('div', null, h('b', null, 'Last backup: '), bt ? clock(bt).s + ', ' + (bm[3] !== '0' ? bm[3] + ' file(s) failed' : bm[2] === '0' ? 'nothing new to save' : bm[2] + ' file(s) saved') : 'none seen yet')];
+  function log(arr) { return arr && arr.length ? h('ul', { class: 'log' }, arr.map(function (l) { return h('li', null, l); })) : null; }
+  return h('section', { class: 'card', id: 'gate-machine' }, h('header', null, h('h2', null, 'Machine, setup and backup')),
+    h('div', { class: 'lines' }, lines),
+    (su.lines || []).length || (G.search_log || []).length || (G.backup || []).length
+      ? h('details', null, h('summary', null, 'Show the machine\'s own lines'), log(su.lines), log(G.search_log), log(G.backup)) : null);
+}
+
+function gatePage() {
+  /* a board started before this tab existed sends nothing about the gate: say so, and draw nothing that could mislead */
+  if (!DATA.gate) return [h('section', { class: 'card gate-now' }, h('div', { class: 'empty' },
+    'The board has to be restarted to show this tab. The program running now was started before the tab was added. The detector tab is not affected.'))];
+  var G = DATA.gate || {}, groups = gateTrials(), all = everyTrial(groups), rf = gateRefs(all), pace = gatePace(all);
+  var picked = state.gsel ? all.filter(function (t) { return t.name === state.gsel; })[0] || null : null;
+  var chosen = picked || all.filter(function (t) { return t.status === 'running'; })[0] ||
+    groups.map(function (g) { return g.base; }).filter(function (t) { return t && t.rows.length; })[0] ||
+    all.filter(function (t) { return t.rows.length; })[0] || null;
+  return [
+    G.problem ? h('div', { class: 'problem' }, mark('stopped'), 'Could not reach the gate machine just now (' + G.problem + ').' + (G.collected_at ? ' Showing the last picture received.' : '')) : null,
+    gateNow(all, pace),
+    gateTable(groups, rf.refs, chosen),
+    gateCurves(groups, chosen),
+    gateTests(groups, rf, chosen, !!picked),
+    gateSpeed(all),
+    gateCost(all, pace),
+    gatePrepared(),
+    gateMachine(),
+    h('footer', null, G.offline ? 'No gate machine is being read. Times are in this computer\'s clock.'
+      : 'Read from the gate machine every ' + (G.every || 60) + ' s. Times are in this computer\'s clock. End times are estimates from the pace so far.')
+  ];
+}
+
+/* ---------- page ---------- */
+function render() {
+  var runs = DATA.runs || [], color = {};
+  runs.forEach(function (r, i) { color[r.name] = SERIES[Math.min(i, SERIES.length - 1)]; });   // by position in the plan: fixed for a run
+  var pl = plan(runs), app = document.getElementById('app'), v = view();
+  var trials = runs.filter(function (r) { return r.kind === 'trial'; });
+  var fin = runs.filter(function (r) { return r.kind === 'final'; });
+  var open = {}; if (state.view === v) Array.prototype.forEach.call(document.querySelectorAll('details'), function (d, i) { open[i] = d.open; });
+  state.view = v;
+  document.title = v === 'gate' ? 'Cat gate training board' : 'Cat detector training board';
+  app.textContent = '';
+  if (v === 'gate') {                              // its own machine, its own cards: nothing of the detector below
+    add(app, [header(), viewTabs(v)]);
+    try { add(app, gatePage()); }
+    catch (e) { add(app, h('div', { class: 'problem' }, mark('stopped'), 'This tab could not be drawn from what was received (' + (e && e.message) + '). The detector tab is not affected.')); }
+  } else add(app, [
+    header(),
+    viewTabs(v),
+    DATA.problem ? h('div', { class: 'problem' }, mark('stopped'), 'Could not reach the training machine just now (' + DATA.problem + '). Showing the last picture received.') : null,
+    stages(runs, pl),
+    nowCard(runs, pl, color),
+    tiles(),
+    costCard(runs, pl),
+    trialsCard(runs, pl, color),
+    trials.length ? chartCard('How the trials improve', trials, color, 'chart-trials') : null,
+    testsCard(), finalCard(runs, pl, color),
+    fin.length && fin[0].rows.length ? chartCard('Final run, pass by pass', fin, color, 'chart-final') : null,
+    glossary(),
+    h('footer', null, 'Read from the training machine every ' + (DATA.every || 60) + ' s. Times are in this computer\'s clock. End times are estimates from the pace so far.')
+  ]);
+  Array.prototype.forEach.call(document.querySelectorAll('details'), function (d, i) { if (open[i]) d.open = true; });
+}
+render();
+window.addEventListener('hashchange', render);    // #detector or #gate: the tab is in the address, so a reload keeps it
+
+/* keep it current */
+setInterval(function () {
+  var f = document.getElementById('fresh'); if (!f) return;
+  if (view() === 'gate') { var g = gateFresh(); f.className = g.cls; f.lastChild.textContent = g.txt; return; }
+  if (!DATA.collected_at || DATA.offline) return;
+  var age = Date.now() / 1000 - DATA.collected_at, every = DATA.every || 60;
+  f.className = 'fresh' + (age > every * 4 ? (DATA.problem ? ' down' : ' stale') : '');
+  f.lastChild.textContent = (age > every * 4 ? 'Last heard from the machine ' : 'Updated ') + ago(age);
+}, 1000);
+if (location.protocol === 'file:') {
+  setTimeout(function () { location.reload(); }, (DATA.every || 60) * 1000);
+} else {
+  setInterval(function () {
+    fetch('board.json', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
+      var hov = document.querySelector('.tip:not([hidden])'), act = document.activeElement;
+      DATA = d; if (d.settings && !state.saving) SET = d.settings;
+      if (hov || (act && act.tagName === 'INPUT')) return;       // never redraw under a hand
+      var run = act && act.getAttribute ? act.getAttribute('data-run') : null;
+      render(); if (run) focusRun(run);
+    }).catch(function () {});
+  }, 20000);
+}
+})();
+</script>
+</body>
+</html>

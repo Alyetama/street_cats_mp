@@ -59,14 +59,40 @@ DET_POOL = DATA / "meta" / "det_gate_pool.parquet"
 GA_META = DATA / "meta" / "ga_meta.parquet"
 LOCAL_CFG = DETECT / "catdet_local.json"
 
-NAME = "catdet_v1"
+def _dataset_version():
+    """Which build the scripts address: CAT_DATASET_VERSION, default 1.
+
+    v1 is the build catdet_v1_20261118 was trained on and is never rebuilt by
+    a later version. A later version (v2, v3, ...) is a NEW directory built
+    from the labels as they are now; it keeps the v1 test reservation (the same
+    reserved creators stay test, so test numbers stay comparable) and the v1
+    1280 cache (a copy is a pure function of its source frame).
+    """
+    raw = os.environ.get("CAT_DATASET_VERSION", "1").strip() or "1"
+    if not raw.isdigit() or not (1 <= int(raw) <= 999):
+        raise SystemExit("CAT_DATASET_VERSION must be a whole number 1-999, not %r" % raw)
+    return int(raw)
+
+
+VERSION = _dataset_version()
+NAME = "catdet_v%d" % VERSION
 DATASET_DIR = DETECT / NAME
-TEST_DIR = DETECT / "catdet_test_v1"
-RESERVATION = DETECT / "catdet_test_v1.json"
-CACHE_DIR = DETECT / "catdet_cache_v1"       # 1280 copies of every candidate
+TEST_DIR = DETECT / ("catdet_test_v%d" % VERSION)
+RESERVATION = DETECT / "catdet_test_v1.json"   # frozen: every version reuses it
+CACHE_DIR = DETECT / "catdet_cache_v1"       # 1280 copies of every candidate (shared)
 HIDDEN_DIR = DATA / "hidden_cats"
-HIDDEN_STORE = HIDDEN_DIR / "flagged.json"
-HIDDEN_RAW = HIDDEN_DIR / "screen_raw.jsonl"   # every COCO cat detection of the screen
+# v1 keeps its original file names (check_catdet / build_report pin their sha256)
+HIDDEN_STORE = HIDDEN_DIR / ("flagged.json" if VERSION == 1 else "flagged_v%d.json" % VERSION)
+HIDDEN_RAW = HIDDEN_DIR / ("screen_raw.jsonl" if VERSION == 1
+                           else "screen_raw_v%d.jsonl" % VERSION)   # every COCO cat detection
+
+
+def hidden_raw_files():
+    """Every earlier screen's raw-detection file, oldest version first (reuse)."""
+    out = [HIDDEN_DIR / "screen_raw.jsonl"]
+    out += sorted(HIDDEN_DIR.glob("screen_raw_v*.jsonl"),
+                  key=lambda p: int(p.stem.rsplit("_v", 1)[1]) if p.stem.rsplit("_v", 1)[1].isdigit() else 0)
+    return [p for p in out if p.exists() and p != HIDDEN_RAW]
 
 # ── fixed decisions ─────────────────────────────────────────────────────────
 CLASS_NAME = "cat"

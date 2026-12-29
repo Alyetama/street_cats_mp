@@ -110,7 +110,7 @@ def decode_all(ids, frames, loc, workers, log):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--replace", action="store_true",
-                    help="remove an earlier catdet_v1 / catdet_test_v1 build first")
+                    help="remove an earlier build of this version (catdet_vN / catdet_test_vN) first")
     ap.add_argument("--decode-workers", type=int, default=8)
     a = ap.parse_args(argv)
     T = {}
@@ -148,10 +148,13 @@ def main(argv=None):
     unreadable = {int(i) for i in hid.get("unreadable", [])}
 
     frames, elig = C.eligible_frames(log)
-    if (elig["eligible_cats"], elig["eligible_frames"]) != (
+    # v1 is pinned to the labels the reservation was drawn from. A later version
+    # is built from the labels as they are now: the reserved creators are still
+    # the test set (their new frames join it), everyone else is train/val.
+    if C.VERSION == 1 and (elig["eligible_cats"], elig["eligible_frames"]) != (
             res["eligibility"]["eligible_cats"], res["eligibility"]["eligible_frames"]):
-        raise SystemExit("labels changed since the reservation (%s vs %s)" % (
-            elig, res["eligibility"]))
+        raise SystemExit("labels changed since the reservation (%s vs %s); build a new "
+                         "version instead (CAT_DATASET_VERSION=2 ...)" % (elig, res["eligibility"]))
     T["eligibility_s"] = round(time.time() - t0, 1)
 
     cand = sorted(i for i in frames if i in screened)
@@ -415,10 +418,10 @@ def main(argv=None):
     pq.write_table(pa.Table.from_pylist([r for r in rows if r["split"] == "test"]),
                    str(tmp_te / "manifest.parquet"))
     (tmp_ds / "dataset.yaml").write_text(
-        "# catdet_v1: gen-1 cat detector, human labels only.\n"
+        "# %s: cat detector, human labels only.\n"
         "# Only train and val are listed; the held-out test set never is.\n"
         "path: %s\ntrain: images/train\nval: images/val\nnc: 1\nnames:\n  0: cat\n"
-        % C.DATASET_DIR)
+        % (C.NAME, C.DATASET_DIR))
     T["write_s"] = round(time.time() - t1, 1)
 
     # ── report (recounted from what was written) ────────────────────────────
@@ -466,8 +469,10 @@ def main(argv=None):
         gseq[gid[i]].add(frames[i]["seq"])
     largest = max(gsz, key=lambda g: gsz[g]) if gsz else None
     report = {
-        "name": C.NAME, "created_at": C.now_iso(),
+        "name": C.NAME, "version": C.VERSION, "created_at": C.now_iso(),
         "build_id": "%s_%s" % (C.NAME, man_sha[:12]),
+        "label_source": "human labels only (labels.sqlite label_source='human')",
+        "test_name": C.TEST_DIR.name,
         "manifest_sha256": man_sha, "boxes_sha256": box_sha,
         "provenance": {
             "detect_build_py_sha256_rules_copied_from": (
