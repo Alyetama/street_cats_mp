@@ -1,6 +1,6 @@
 # Cat candidate mining and review queues
 
-_Generated 2026-09-05 23:34 on the <user> host. Seed 20260905, study cutoff 2021-01-01._
+_Generated 2026-09-05 23:34. Seed 20260905, study cutoff 2021-01-01._
 
 There are zero verified cat labels in this corpus. Mapillary's `object--animal--ground` class is species-blind and every model in the dogs project is dog-specific, so this pipeline is a cold start: it mines candidates from the dog detector's leftovers, screens them with a zero-shot vision-language model, adjudicates a budgeted slice with a vision LLM, and emits ranked queues for human review. **Every automated verdict is a weak label and is kept in its own column; no automated label is ever written into a human-label field.**
 

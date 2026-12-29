@@ -1,9 +1,9 @@
 # catreview — standalone cat review dashboard
 
 Human review UI for the street cats study. Full operating instructions are in
-`<path-to-repo>/docs/dashboard.md`.
+`docs/dashboard.md`.
 
-Deliberately independent of `<path-to-dog-project>/tools/dashboard`: own package, own SQLite
+Deliberately independent of the dog project's `tools/dashboard`: own package, own SQLite
 database, own port (**8611** vs the dogs dashboard's 8050), own asset cache.
 No code is imported from that repo and nothing is written into it.
 
@@ -39,5 +39,5 @@ tools/
   selftest.py               end-to-end check
 ```
 
-Runtime requirements, all present in `<path-to-envs>/mp14`:
+Runtime requirements, all present in the dashboard's environment:
 python >= 3.9, flask, pillow, pyarrow.

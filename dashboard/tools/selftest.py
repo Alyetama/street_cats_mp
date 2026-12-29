@@ -2350,9 +2350,9 @@ def run(root=None, keep=False, bind_port=None):
            [oct(os.stat(str(f_)).st_mode & 0o777) for f_ in _bout.rglob("accounts.sqlite")])
 
     # ---- cookies a sibling subdomain cannot forge ----
-    # <public-host> shares <parent-domain> with label, dogs, status, deer-lookup
-    # and caribou. Any of them can set Domain=.<parent-domain> and the browser sends
-    # it here too, so without __Host- a compromised sibling can plant a session.
+    # The public host shares its parent domain with other dashboards. Any of
+    # them can set a cookie for the parent domain and the browser sends it
+    # here too, so without __Host- a compromised sibling can plant a session.
     _hc = gapp.test_client()
     _hp = _hc.get("/login", base_url="https://cats.example.org")
     _hset = " ".join(_hp.headers.getlist("Set-Cookie"))
@@ -2872,8 +2872,11 @@ def run(root=None, keep=False, bind_port=None):
        fcl.get("/review").status_code in (302, 303))
 
     # ---- nothing written into the dogs repo ----
-    dogs = Path("<path-to-dog-project>")
-    if dogs.exists():
+    # Where that is, is this machine's: "dogs_repo" in the local settings
+    # file. Without it there is no dog project here to have written into.
+    from catreview import local as _local
+    dogs = Path(_local.string("dogs_repo") or os.devnull)
+    if dogs.is_dir():
         newest = max((p.stat().st_mtime for p in (dogs / "tools" / "dashboard").glob("*")),
                      default=0)
         ck("dogs dashboard dir untouched by this run", newest < time.time() - 300,

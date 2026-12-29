@@ -2,46 +2,49 @@
 
 Standalone human-review application for the street cats study. **Separate from
 the street dogs dashboard in every respect**: its own code under
-`<path-to-repo>/dashboard/`, its own SQLite database, its own port and its own asset
-cache. Nothing is imported from `<path-to-dog-project>`, no file is shared with it, and
+`dashboard/` in this repository, its own SQLite database, its own port and its own asset
+cache. Nothing is imported from the dog project's checkout, no file is shared with it, and
 nothing is ever written into it.
+
+Paths in this document are relative to the checkout. Nothing tracked here names
+one machine's account, drives or addresses: what is only true of the host it
+runs on is in `dashboard/local.json`, which git does not track
+(`dashboard/local.example.json` shows the keys; `catreview/local.py` reads it).
 
 | | cat dashboard | dogs dashboard |
 |---|---|---|
-| code | `<path-to-repo>/dashboard/` | `<path-to-dog-project>/tools/dashboard/` |
+| code | `dashboard/` | `tools/dashboard/` in the dog project |
 | port | **8611** | 8050 |
-| database | `<path-to-repo>/data/labels/labels.sqlite` | its own |
-| asset cache | `<path-to-repo>/dashboard/cache/` | its own |
+| database | `data/labels/labels.sqlite` | its own |
+| asset cache | `dashboard/cache/` | its own |
 
 Both can run at the same time.
 
 ## Launch
 
 ```bash
-<path-to-python:mp14> \
-    <path-to-repo>/dashboard/run_dashboard.py serve \
+python dashboard/run_dashboard.py serve \
     --host 127.0.0.1 --port 8611 --annotator <your-name>
 ```
 
-Then open <http://127.0.0.1:8611/>. To reach it from another machine on the
-tailnet, add the tailnet address the way the dogs service does:
-`--host <private-address>,127.0.0.1` is *not* supported here — pass a single
-interface, e.g. `--host 0.0.0.0`, or tunnel with
-`ssh -L 8611:127.0.0.1:8611 <user>@<host>`.
+Then open <http://127.0.0.1:8611/>. To reach it from another machine on a
+private network, a comma-separated list of addresses (the way the dogs service
+takes one) is *not* supported here — pass a single interface, e.g.
+`--host 0.0.0.0`, or tunnel with `ssh -L 8611:127.0.0.1:8611 <user>@<host>`.
 
-`mp14` is the only env that needs to be involved (flask, pillow, pyarrow are
-all present). Startup imports every `queue_*.parquet` it finds; pass
+`python` is the dashboard environment's interpreter, the only environment that
+needs to be involved (flask, pillow, pyarrow). Startup imports every `queue_*.parquet` it finds; pass
 `--no-import` to skip that.
 
-Runtime knobs, all optional: `--root` (project root, default
-`<path-to-repo>`), `--db` (override the SQLite path), `--cache` (asset cache dir).
+Runtime knobs, all optional: `--root` (project root, default the checkout
+the script is in), `--db` (override the SQLite path), `--cache` (asset cache dir).
 Environment equivalents: `CATDASH_ROOT`, `CATDASH_PORT`, `CATDASH_CACHE`.
 The server refuses to start on port 8050.
 
 ### Image roots
 
-Frames and crops are served only from the directories in
-`config.DEFAULT_IMAGE_ROOTS`, plus the project root and anything in
+Frames and crops are served only from the directories listed as
+`image_roots` in `dashboard/local.json`, plus the project root and anything in
 `CATDASH_IMAGE_ROOTS` (`os.pathsep`-separated). A task whose `frame_path` falls
 outside them answers **403** on its picture, which on its own looks like a
 broken dashboard rather than a queue the configuration has not caught up with.
@@ -50,10 +53,10 @@ Startup therefore names any queue in that state, with the directory and the
 exact variable to set, and the overview page carries the same list in an
 **images that cannot be served** panel. `/api/image_roots` returns it as JSON.
 
-`<path-to-home>/dogs_detection/other_animals` is in the default list because the
-682 frames of the `other_animals_frames` queue live there rather than on the
-four image drives; until it was added the whole queue answered 403 on every
-picture. It is a default rather than an environment variable because a queue
+The directory of the `other_animals_frames` queue is in that list because its
+682 frames live there rather than on the four image drives; until it was added
+the whole queue answered 403 on every picture. The list is a file rather than
+only an environment variable because a queue
 that goes dark whenever someone forgets a prefix is worse than an explicit,
 reviewed entry. New entries are added one directory at a time — never a parent
 "just in case" — because this list is what stops a queue file from pointing the
@@ -61,7 +64,7 @@ server at arbitrary paths on disk.
 
 ## Pointing it at a queue
 
-Queue files are read from `<path-to-repo>/data/candidates/` and must be named
+Queue files are read from `data/candidates/` and must be named
 `queue_<name>.parquet` with the columns of the interface contract
 (`cand_id, task_type, image_id, det_idx, crop_path, frame_path, x1..y2,
 box_px, siglip_cat, siglip_top1, siglip_top1_p, llm_verdict, llm_conf,
@@ -235,9 +238,10 @@ other dashboard's policy allowed.
 
 ### Serving it in public
 
-It is served at **https://<public-host>**, through a Cloudflare tunnel:
+It is served at its public host name (`<public-host>` below), through a
+Cloudflare tunnel:
 
-    <public-host>                     TLS terminates at Cloudflare's edge
+    <public-host>                       TLS terminates at Cloudflare's edge
       -> cloudflared                    street-cats-dashboard_tunnel.service
            ~/.cloudflared/street-cats-dashboard_config.yml
       -> http://127.0.0.1:8611          street-cats-dashboard.service
@@ -246,7 +250,7 @@ Two units, and both have to be enabled for the site to survive a reboot:
 
 | unit | what it is |
 |---|---|
-| `street-cats-dashboard.service` | the app. Source of truth: `deploy/street-cats-dashboard.service` in this repo |
+| `street-cats-dashboard.service` | the app. Template: `deploy/street-cats-dashboard.service` in this repo, with this host's account and paths filled in on install |
 | `street-cats-dashboard_tunnel.service` | cloudflared |
 
 The app binds **127.0.0.1 only**. The tunnel is the way in; binding the
@@ -895,7 +899,7 @@ automated agreement, so the human verdict has to be produced independently.
 
 Panoramic frames (up to 11000×5500 equirectangular) are always browsed
 downscaled — 2400 px longest side for panos, 1600 px otherwise, cached as JPEG
-under `<path-to-repo>/dashboard/cache/`. Full resolution is served only for an
+under `dashboard/cache/`. Full resolution is served only for an
 explicit `?full=1` request.
 
 ## Grid triage
@@ -1018,7 +1022,7 @@ genuinely cannot reach the server says so instead of looking empty.
 
 ## Persistence and durability
 
-`<path-to-repo>/data/labels/labels.sqlite`, schema version **1.1** recorded in the
+`data/labels/labels.sqlite`, schema version **1.1** recorded in the
 `schema_meta` table. A 1.0 file is upgraded **in place** on first start —
 `db.MIGRATIONS` adds `crop_box` to `labels` and `label_events` and nothing
 else moves; existing annotation is untouched and re-opening is a no-op. A
@@ -1026,7 +1030,7 @@ version this build has no upgrade path to is still a hard stop.
 
 WAL journal with `synchronous=FULL`, one transaction per label, so every
 accepted label is fsynced before the browser is told it was saved. Every write
-is *also* appended to `<path-to-repo>/data/labels/label_journal.jsonl`
+is *also* appended to `data/labels/label_journal.jsonl`
 and fsynced, so annotation survives even a damaged database file:
 
 ```bash
@@ -1067,18 +1071,17 @@ copied straight from the queue. They are never merged.
 ## Export
 
 ```bash
-<path-to-python:mp14> \
-    <path-to-repo>/dashboard/run_dashboard.py export --val-frac 0.2
+python dashboard/run_dashboard.py export --val-frac 0.2
 ```
 
 (or the **run export** button on the overview page). Optional:
 `--date YYYYMMDD` (default today UTC), `--queue NAME`, `--out-dir`,
 `--copy-images` (default is to symlink frames and crops rather than duplicate
-gigabytes on <drive>).
+gigabytes on the data drive).
 
 Products:
 
-1. `<path-to-repo>/data/labels/verified_<YYYYMMDD>.parquet` — the interface-contract
+1. `data/labels/verified_<YYYYMMDD>.parquet` — the interface-contract
    table: `cand_id, image_id, det_idx, seq, label, annotator, labeled_at,
    label_source, boxes` plus `split`, `split_key`, `task_type`, `queue_name`
    and `crop_box`. **Human labels only**; `label_source` is always `human`.
@@ -1086,7 +1089,7 @@ Products:
    `split`/`task_type` already do — it is null wherever the reviewer accepted
    the detector's rectangle, which is the normal case, and a consumer that
    predates it can ignore the column.
-2. `<path-to-repo>/data/labels/automated_<YYYYMMDD>.parquet` — the machine evidence
+2. `data/labels/automated_<YYYYMMDD>.parquet` — the machine evidence
    (`siglip_*`, `llm_*`, `priority`, `source_pool`), a separate file joinable
    on `cand_id`. Kept apart on purpose so the agreement analysis has two
    independent sources.
@@ -1128,8 +1131,7 @@ reports `seq_straddles_split`, which must be 0.
 ## Selftest
 
 ```bash
-<path-to-python:mp14> \
-    <path-to-repo>/dashboard/run_dashboard.py --root /tmp/catdash_selftest \
+python dashboard/run_dashboard.py --root /tmp/catdash_selftest \
     selftest --bind-port 8611
 ```
 
@@ -1140,14 +1142,14 @@ and split integrity. It writes only under the `--root` you give it.
 
 ## Dev roots (not real data)
 
-Two throwaway roots live under `<path-to-repo>/dashboard/` and hold only fixtures:
+Two throwaway roots live under `dashboard/` and hold only fixtures:
 
 * `devdata/` — the synthetic queue built by `selftest` (its own
   `labels.sqlite`, unrelated to the real one).
 * `realcheck/` — a 30-row slice materialised from Track 1's
   `cand_pool.parquet` / `oa_frame_tasks.parquet` for the real-data check
   below, written here deliberately so nothing lands in
-  `<path-to-repo>/data/candidates/`.
+  `data/candidates/`.
 
 Both are safe to delete. Neither is ever read by `serve` unless you point
 `--root` at them.
@@ -1355,5 +1357,5 @@ Not yet exercised by anything: a genuine `queue_<name>.parquet` from Track 1
 sustained throughput with a human at the keyboard.
 
 The dogs repo was unchanged across the whole deployment: a before/after
-manifest of `<path-to-dog-project>` (depth 3, plus all of `tools/dashboard`) diffed clean
+manifest of the dog project's checkout (depth 3, plus all of `tools/dashboard`) diffed clean
 (`DOGS_REPO_UNCHANGED`).

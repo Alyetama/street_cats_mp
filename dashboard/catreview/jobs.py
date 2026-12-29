@@ -138,7 +138,7 @@ def _starttime(pid):
 def _user_bus_env():
     """An environment in which `systemd-run --user` can find the user bus.
 
-    The unit is a System service with User=<user>, and such a service does not
+    The unit is a System service with a User= line, and such a service does not
     get an XDG_RUNTIME_DIR. Without one, systemd-run cannot reach the user
     manager and every job would silently fall back to an undetached orphan.
     """

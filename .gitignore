@@ -5,6 +5,9 @@ data/
 logs/
 models/
 dashboard/cache/
+# this machine's own settings: where its photos are mounted, which
+# interpreter trains (dashboard/local.example.json shows the keys)
+dashboard/local.json
 dashboard/devdata/
 dashboard/realcheck/
 dashboard/_backup_*/

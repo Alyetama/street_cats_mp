@@ -1,0 +1,9 @@
+{
+  "image_roots": [
+    "<path-to-photos>/grid_runs",
+    "<path-to-photos>/other_animals"
+  ],
+  "train_python": "<path-to-training-env>/bin/python",
+  "reserved_usernames": ["<name-of-this-site>"],
+  "dogs_repo": "<path-to-dog-project>"
+}

@@ -125,7 +125,8 @@ def cmd_serve(a):
             print("  queue %-22s %6d tasks under %s" % (r["queue_name"], r["n_tasks"],
                                                         r["prefix"]))
             print("    e.g. %s" % r["example"])
-        print("  Their pictures will answer 403. Serve them by adding the directory:")
+        print("  Their pictures will answer 403. Serve them by adding the directory to")
+        print("  \"image_roots\" in dashboard/local.json, or for one run:")
         print("    CATDASH_IMAGE_ROOTS=%s %s serve ...\n"
               % (os.pathsep.join(sorted({r["prefix"] for r in bad})), sys.argv[0]))
     _check_public_bind(a.host)
@@ -527,7 +528,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="run_dashboard.py", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", default=None, help="project root (default $CATDASH_ROOT or "
-                                                "<path-to-repo>)")
+                                                "the checkout this script is in)")
     p.add_argument("--db", default=None, help="override labels.sqlite path")
     sub = p.add_subparsers(dest="cmd", required=True)
 

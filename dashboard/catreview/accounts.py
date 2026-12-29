@@ -40,6 +40,7 @@ import sqlite3
 import threading
 import time
 
+from . import local
 from .config import as_db_path
 
 SCHEMA_VERSION = 1
@@ -79,8 +80,10 @@ RESERVED = frozenset({
     "all", "none", "anon", "unknown", "null", "me", "nobody", "everyone",
     "admin", "admins", "administrator", "root", "staff", "support",
     "moderator", "mod", "system", "security", "help", "official",
-    "owner", "owners", "dashboard", "catreview", "streetcats", "<user>",
-})
+    "owner", "owners", "dashboard", "catreview", "streetcats",
+    # ...and the names this deployment keeps for itself (its site, its service
+    # account): its own, so they come from the local settings file.
+}) | frozenset(n.strip().casefold() for n in local.strings("reserved_usernames"))
 
 
 # How stale "last seen" may get before a request writes it again. Every

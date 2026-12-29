@@ -2,7 +2,13 @@
 import os
 from pathlib import Path
 
-DEFAULT_ROOT = "<path-to-repo>"
+from . import local
+
+# The checkout this file is in. Nothing here names a directory of one
+# machine: what is only true of the host it runs on (where the photos are
+# mounted, which interpreter can train) is read from dashboard/local.json,
+# which git does not track -- see local.py.
+DEFAULT_ROOT = str(Path(__file__).resolve().parents[2])
 
 # Port 8611 is the cat dashboard. The street_dogs_mp dashboard uses 8050 —
 # these must never collide; both may run at the same time on this host.
@@ -12,8 +18,9 @@ DOGS_DASHBOARD_PORT = 8050
 # The interpreter that can train. Deliberately NOT the one running this app:
 # the dashboard environment has flask and pyarrow and no torch, and it should
 # stay that way -- this process must never import ultralytics. Training runs
-# as a detached job under the interpreter named here.
-DEFAULT_TRAIN_PYTHON = "<path-to-python:yolo>"
+# as a detached job under the interpreter $CATDASH_TRAIN_PYTHON or the local
+# settings file names; there is no default, because an absolute interpreter
+# path is one machine's.
 
 # Directories images may be served from. Anything outside these is refused.
 #
@@ -21,21 +28,13 @@ DEFAULT_TRAIN_PYTHON = "<path-to-python:yolo>"
 # server at arbitrary paths on disk -- so entries are added deliberately, one
 # directory at a time, never a parent "just in case".
 #
-# other_animals: the 682 frames of the `other_animals_frames` queue live here
-# rather than on the four image drives. Until this entry existed the whole
-# queue answered 403 on every picture and nothing said why. Kept as a default
-# rather than an environment variable because a queue that goes dark whenever
-# someone forgets a prefix is worse than an explicit, reviewed entry.
-DEFAULT_IMAGE_ROOTS = (
-    "<path-to-home>/capybara/street_dogs_mp_capybara/grid_runs",
-    "<path-to-home>/dogs_detection/other_animals",
-    "<path-to-drives>/bobcat/street_dogs/mp/grid_runs",
-    "<path-to-drives>/jackal/street_dogs_mp_jackal/grid_runs",
-    "<path-to-drives>/lynx/street_dogs_mp_lynx/grid_runs",
-    "<path-to-drives>/zebra/street_dogs_photos",
-    "<path-to-drives>/macaw/street_dogs_photos",
-    "<path-to-drives>/jackal/street_dogs_photos",
-)
+# The list is this deployment's, so it is not written here: it is the
+# "image_roots" of the local settings file (local.py), plus anything in
+# $CATDASH_IMAGE_ROOTS, plus the project root. Kept in a file rather than only
+# in an environment variable because a queue that goes dark whenever someone
+# forgets a prefix is worse than an explicit, reviewed entry: the 682 frames
+# of the `other_animals_frames` queue answered 403 on every picture, and
+# nothing said why, until their directory was listed.
 
 
 def as_db_path(value, what="database path"):
@@ -93,8 +92,8 @@ class Config:
         # The Sweep tab only ever reads it.
         self.sweep_dir = self.data_dir / "sweep"
         self.jobs_dir = self.data_dir / "jobs"
-        self.train_python = os.environ.get("CATDASH_TRAIN_PYTHON",
-                                           DEFAULT_TRAIN_PYTHON)
+        self.train_python = (os.environ.get("CATDASH_TRAIN_PYTHON")
+                             or local.string("train_python"))
         # ultralytics keeps its settings in ~/.config/Ultralytics/settings.json
         # and resolves a relative `data:` path against the datasets_dir it
         # finds there. On this box that key points at an unrelated project, so
@@ -110,7 +109,8 @@ class Config:
         if isinstance(roots, str):
             roots = [r for r in roots.split(os.pathsep) if r]
         self.image_roots = tuple(
-            Path(p).resolve() for p in (tuple(roots) + DEFAULT_IMAGE_ROOTS + (str(self.root),))
+            Path(p).resolve() for p in (tuple(roots) + local.strings("image_roots")
+                                        + (str(self.root),))
         )
         # Subtrees no picture may ever come from, whatever the roots say.
         #

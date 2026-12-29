@@ -45,10 +45,10 @@ from . import accounts as acct
 # cookie whose name starts with it is ACCEPTED only when it is Secure, Path=/
 # and carries no Domain -- which together mean only this exact host can set it.
 #
-# That matters here because <public-host> has siblings. label, dogs, status,
-# deer-lookup and caribou all sit under <parent-domain>, and cookies do not respect
-# origin the way everything else does: any of them can set a cookie for
-# Domain=.<parent-domain> and the browser will send it here too. Without the prefix,
+# That matters here because the public host has siblings. Other dashboards
+# sit under the same parent domain, and cookies do not respect origin the way
+# everything else does: any of them can set a cookie for the parent domain
+# and the browser will send it here too. Without the prefix,
 # a compromised sibling can plant its own valid session cookie and silently put
 # a reviewer into an account the attacker controls -- the same outcome the
 # login-CSRF gate exists to prevent, reached without a form post at all.

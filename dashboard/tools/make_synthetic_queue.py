@@ -135,5 +135,6 @@ def build(root, n_crop=24, n_frame=6, seed=20260905):
 if __name__ == "__main__":
     import json
     root = sys.argv[1] if len(sys.argv) > 1 else os.environ.get(
-        "CATDASH_ROOT", "<path-to-repo>/dashboard/devdata")
+        "CATDASH_ROOT", os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "devdata"))
     print(json.dumps(build(root), indent=2))
