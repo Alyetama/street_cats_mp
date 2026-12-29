@@ -29,3 +29,10 @@ __pycache__/
 # and the trailing * catches the -wal and -shm siblings too.
 <catreview.config.Config object at *
 backups/
+# what ultralytics leaves behind when a command is run from the checkout: its
+# validation pictures (they show study imagery) and the weights it downloads
+runs/
+*.pt
+*.engine
+# dated copies of a tool kept beside it while it was being changed
+tools/catdet/board/before_*/
