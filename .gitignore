@@ -19,6 +19,10 @@ __pycache__/
 *.pem
 .env
 .env.*
-# a formatting bug once created directories named after a repr'd Config object
+# A store used to str() whatever path it was handed, so Accounts(cfg) rather
+# than Accounts(cfg.accounts_db) created an empty accounts database named
+# after the repr'd Config object in the working directory. config.as_db_path
+# raises a TypeError on that now; this stays as a net for an older checkout,
+# and the trailing * catches the -wal and -shm siblings too.
 <catreview.config.Config object at *
 backups/

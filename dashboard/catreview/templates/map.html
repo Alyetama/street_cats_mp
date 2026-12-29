@@ -1,16 +1,21 @@
 {% extends "base.html" %}{% block title %}catreview · map{% endblock %}
 {% block body %}
 <h1>Where the cats are</h1>
-<p class="sub">Candidates by where the picture was taken. Counts are <b>binned</b>, not one mark
-  per candidate &mdash; 22,000 marks is a smear at world zoom, and the question here is where
-  cats are being found, not which doorway any one of them was in.</p>
+<p class="sub">Cats by where the picture was taken. Counts are <b>binned</b>, not one mark
+  per cat &mdash; tens of thousands of marks are a smear at world zoom, and the question here is
+  where cats are being found, not which doorway any one of them was in.{% if layers %} The detector's
+  cats come from every photo it swept and no person has checked them; the other three views
+  are the candidates people review.{% endif %}</p>
 
 <div class="review">
   <section class="stage" style="gap:14px">
     <div class="filters">
       <label class="field micro">show
         <select id="m-show">
-          <option value="cat">confirmed cats</option>
+          {# a sweep store that tools/catsweep/catmap.py has built: the page
+             opens on the newest, since it is the answer to the heading #}
+          {% for L in layers %}<option value="sweep:{{ L.key }}"{% if loop.first %} selected{% endif %}>cats the detector found &middot; {{ L.label }}</option>
+          {% endfor %}<option value="cat">confirmed cats</option>
           <option value="labelled">everything reviewed</option>
           <option value="all">every candidate</option>
         </select>
@@ -48,7 +53,7 @@
       <div class="sh">by country</div>
       <div class="tblwrap" style="max-height:420px;overflow:auto">
         <table class="tbl"><thead>
-          <tr><th>iso3</th><th class="num">cats</th><th class="num">reviewed</th><th class="num">candidates</th></tr>
+          <tr id="m-chead"><th>iso3</th><th class="num">cats</th><th class="num">reviewed</th><th class="num">candidates</th></tr>
         </thead><tbody id="m-countries"></tbody></table>
       </div>
     </div>

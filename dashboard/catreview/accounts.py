@@ -40,6 +40,8 @@ import sqlite3
 import threading
 import time
 
+from .config import as_db_path
+
 SCHEMA_VERSION = 1
 
 ROLES = ("owner", "admin", "member")
@@ -544,7 +546,7 @@ def _secure(path):
 
 class Accounts:
     def __init__(self, db_path):
-        self.db_path = str(db_path)
+        self.db_path = as_db_path(db_path, "Accounts db_path")
         d = os.path.dirname(self.db_path)
         if d:
             os.makedirs(d, exist_ok=True)

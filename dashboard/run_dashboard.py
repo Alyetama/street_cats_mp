@@ -11,6 +11,8 @@
     stats            print progress
     recover-journal  replay the fsynced JSONL journal into the DB
     backfill-coords  fill tasks.lon/lat from the Mapillary metadata
+    jobs             list, follow or stop the background jobs the dashboard started
+    build-detect     a detection dataset from the crops people have reviewed
     backup           verified copy of both databases
     audit-passwords  which accounts fail today's password policy
     selftest         end-to-end check against a synthetic queue
@@ -293,6 +295,80 @@ def cmd_backfill_coords(a):
               % (cov["n_tasks"] - cov["n_with_coords"]))
 
 
+def cmd_jobs(a):
+    """The same job records the Datasets tab reads.
+
+    That tab starts work that outlives the request -- an export -- as a
+    detached job under the systemd user manager. The records are
+    plain files, so they are just as readable from here, which matters when the
+    dashboard itself is the thing that is wrong.
+    """
+    from catreview.jobs import JobStore, JobError, LANES, can_detach
+
+    cfg = _cfg(a)
+    js = JobStore(cfg.jobs_dir)
+
+    if a.cancel:
+        try:
+            res = js.cancel(a.cancel)
+        except JobError as exc:
+            raise SystemExit(str(exc))
+        raise SystemExit(0 if res.get("ok") else str(res.get("error")))
+    if a.forget:
+        try:
+            js.forget(a.forget)
+        except JobError as exc:
+            raise SystemExit(str(exc))
+        print("forgotten %s" % a.forget)
+        return
+    if a.log:
+        try:
+            print(js.log_tail(a.log, chars=200000)["text"])
+        except JobError as exc:
+            raise SystemExit(str(exc))
+        return
+
+    print("jobs in %s" % cfg.jobs_dir)
+    print("work started now %s survive a restart of the dashboard"
+          % ("WOULD" if can_detach() else "would NOT"))
+    for lane in LANES:
+        held = js.lane_holder(lane)
+        print("  lane %-7s %s" % (lane, held["id"] if held else "free"))
+    print()
+    rows = js.listing(limit=a.limit)
+    if not rows:
+        print("  nothing has been run yet")
+        return
+    for r in rows:
+        prog = js.progress(r) if r.get("state") == "running" else None
+        print("  %-34s %-11s %-9s %s%s" % (
+            r["id"], r["state"],
+            ("exit %s" % r["exit_code"]) if r.get("exit_code") is not None else "",
+            r.get("who") or "",
+            ("  %d/%d %s" % (prog["done"], prog["total"], prog["what"])) if prog else ""))
+        if r.get("note"):
+            print("      %s" % r["note"])
+        if a.verbose:
+            print("      %s" % " ".join(r.get("argv") or []))
+
+
+def cmd_build_detect(a):
+    """A detection dataset from human-reviewed crops, under data/detect/.
+
+    See catreview/detect_build.py for every rule it applies and why. --dry-run
+    prints what would be written and writes nothing.
+    """
+    from catreview import detect_build as D
+    cfg = _cfg(a)
+    store = LabelStore(cfg.db_path, cfg.journal_path)
+    if a.dry_run:
+        print(json.dumps(D.plan(store, cfg, a.val_frac)["summary"], indent=2))
+        return
+    rep = D.build(store, cfg, val_frac=a.val_frac, workers=a.workers,
+                  progress=lambda s: print(s, flush=True))
+    print(json.dumps(rep, indent=2))
+
+
 def cmd_backup(a):
     """A consistent, verified copy of both databases.
 
@@ -507,6 +583,22 @@ def main(argv=None):
     s.add_argument("--meta", default=None,
                    help="ga_meta.parquet (default <ROOT>/data/meta/ga_meta.parquet)")
     s.set_defaults(func=cmd_backfill_coords)
+
+    s = sub.add_parser("jobs", help="list, follow or stop background jobs")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--verbose", action="store_true", help="also print each argv")
+    s.add_argument("--log", default=None, metavar="JOB", help="print a job's log")
+    s.add_argument("--cancel", default=None, metavar="JOB", help="stop a running job")
+    s.add_argument("--forget", default=None, metavar="JOB",
+                   help="delete a finished job's record and log")
+    s.set_defaults(func=cmd_jobs)
+
+    s = sub.add_parser("build-detect",
+                       help="a detection dataset from the reviewed crops")
+    s.add_argument("--val-frac", type=float, default=0.2)
+    s.add_argument("--workers", type=int, default=None)
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(func=cmd_build_detect)
 
     s = sub.add_parser("backup", help="verified copy of both databases")
     s.add_argument("--out", default=None, help="directory (default <ROOT>/backups)")

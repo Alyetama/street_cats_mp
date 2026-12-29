@@ -401,12 +401,12 @@ dl.kv dd{
    the image. No control is ever pre-selected: the human verdict has to be
    independent of the advisory panel. */
 .strip{
-  display:flex;align-items:stretch;gap:8px;flex-wrap:nowrap;
+  display:flex;min-width:0;align-items:stretch;gap:8px;flex-wrap:nowrap;
   height:var(--strip-h);min-height:var(--strip-h);
 }
 .cap{
   --c:var(--ink-3);
-  position:relative;flex:0 0 112px;overflow:hidden;box-shadow:var(--lift);
+  position:relative;flex:1 1 0;min-width:0;max-width:112px;overflow:hidden;box-shadow:var(--lift);
   background:var(--raised);border:1px solid var(--line-2);
   border-bottom:3px solid var(--c);border-radius:var(--r-sm);
   cursor:pointer;text-align:left;padding:9px 11px;
@@ -415,13 +415,14 @@ dl.kv dd{
 }
 .cap:hover{background:var(--raised-2)}
 .cap:active{transform:translateY(1px)}
-.cap.aux{flex:0 0 96px}
+.cap.aux{max-width:96px}
 .cap-fill{
   position:absolute;left:0;right:0;bottom:0;background:var(--c);opacity:.22;
   transition:height .16s ease;pointer-events:none;
 }
 .cap-top{position:relative;display:flex;align-items:center;justify-content:space-between;gap:6px}
-.cap-name{position:relative;color:var(--ink-2);font-size:10px}
+.cap-name{position:relative;color:var(--ink-2);font-size:10px;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
 /* The count is the one place a class hue is allowed to be type, so it has to
    be large type: at 15px/600 it needed 4.5:1 and the taxonomy sits at 3.8-4.4
    on a lifted control. At 19px/700 the requirement is 3:1, every hue clears
@@ -444,6 +445,46 @@ dl.kv dd{
 /* the map surface. A fixed height because echarts sizes to its container and a
    container that sizes to its content is a zero-height canvas. */
 .mapwell{height:min(70vh,640px);width:100%;border-radius:var(--r)}
+
+/* the tail of a running job's output. A <pre> because it IS terminal output:
+   ultralytics draws a column-aligned table, and reflowing it is unreadable.
+   Bounded in height and scrolled to the bottom by the script, since the
+   interesting end of a log is the end. */
+.logwrap{
+  max-height:340px;overflow:auto;background:var(--well);border:1px solid var(--line-soft);
+  border-radius:var(--r-sm);padding:8px 10px;
+}
+.logwrap pre{
+  margin:0;font:11px/1.45 var(--mono);color:var(--ink-2);
+  white-space:pre;tab-size:8;
+}
+/* a run's own plots, at a size where a confusion matrix is still readable and
+   twenty of them are still a page */
+.plotgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.plotgrid figure{margin:0;min-width:0}
+.plotgrid img{
+  width:100%;height:auto;display:block;border:1px solid var(--line-soft);
+  border-radius:var(--r-sm);background:var(--well);
+}
+.plotgrid figcaption{font:10.5px/1.4 var(--mono);color:var(--ink-3);margin-top:3px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Each tile is a real <button>, not an <img> with a click handler: Enter and
+   Space come free, it takes focus in document order, and a screen reader
+   announces it as something that does something. */
+.plotgrid button{
+  display:block;width:100%;padding:0;border:0;background:none;cursor:zoom-in;
+  font:inherit;color:inherit;text-align:left;border-radius:var(--r-sm);
+}
+.plotgrid button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+
+/* The plot viewer. Wider than the keyboard-help dialog, which is sized for a
+   key list, and bounded by the VIEWPORT rather than by the image -- these are
+   1500-2500px wide and a dialog sized to one is a dialog you scroll. */
+.modalinner.wide{max-width:min(1600px,95vw)}
+.modalinner.wide img{
+  width:100%;height:auto;max-height:calc(100vh - 150px);object-fit:contain;
+  display:block;background:var(--well);border-radius:var(--r-sm);
+}
 .rail .panel{padding:12px 14px}
 .advisory{border-left:2px solid var(--acc)}
 .note{font-size:11.5px;color:var(--ink-3);margin:0 0 10px;line-height:1.45}
@@ -688,3 +729,248 @@ dl.kv dd{
   text-align:center;color:var(--ink-3);font-size:12.5px;
 }
 .empty b{display:block;color:var(--ink-2);font-size:13.5px;margin-bottom:5px}
+
+/* ── sweep ─────────────────────────────────────────────────────────────────
+   The cat detector sweep's monitor. Progress is magnitude, so it is amber,
+   never a taxonomy hue; a finished drive or region reads as a full amber bar,
+   not as "cat green". The headline cards keep one height whether a sweep is
+   running or not: an idle card says "—", it does not disappear. */
+.sweepbar{margin-top:-4px}
+.sweepstage{display:flex;flex-direction:column;gap:14px;margin-bottom:14px}
+.sweepstage .grid{gap:14px}
+.smodel{font:11.5px/1.3 var(--mono);color:var(--ink-3);text-transform:none;letter-spacing:0;
+  text-align:right;overflow-wrap:anywhere}
+.tag.bad{background:var(--danger);color:var(--on-acc)}
+.kpis{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:10px;margin:0 0 12px}
+@media (max-width:1180px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.kpi{
+  position:relative;min-width:0;overflow:hidden;
+  background:var(--raised);border:1px solid var(--line-soft);border-radius:var(--r-sm);
+  padding:10px 12px 9px;box-shadow:var(--lift);
+}
+.kpi.lead{grid-column:span 2}
+.kpi .k{font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;
+  color:var(--ink-3);font-weight:500;position:relative}
+.kpi .v{font:600 22px/1.15 var(--sans);letter-spacing:-.02em;margin-top:7px;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;position:relative}
+.kpi.lead .v{font-size:34px;color:var(--acc)}
+.kpi .f{font-size:11px;color:var(--ink-3);margin-top:4px;position:relative;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* the img/s sparkline is the card's background, not a second chart */
+.kpi .spark{position:absolute;left:0;right:0;bottom:0;height:46px;opacity:.5;pointer-events:none}
+.kpi .spark svg{width:100%;height:100%;display:block}
+.bigbar{height:8px;border-radius:4px;background:var(--ground);overflow:hidden;margin:0 0 10px;
+  border:1px solid var(--line-soft)}
+.bigbar>i{display:block;height:100%;width:0;background:var(--acc);transition:width .4s ease}
+.drows{display:grid;grid-template-columns:minmax(80px,max-content) minmax(80px,1fr) auto;
+  column-gap:10px;row-gap:7px}
+.drow{grid-column:1/-1;display:grid;grid-template-columns:subgrid;align-items:center;font-size:12px}
+.drows>.note{grid-column:1/-1}
+.drow .dn{font-family:var(--mono);color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
+.drow .dt{height:6px;border-radius:3px;background:var(--ground);overflow:hidden}
+.drow .dt>i{display:block;height:100%;background:var(--seq-5)}
+.drow.done .dt>i{background:var(--acc)}
+.drow.idle .dn{color:var(--ink-3)}
+.drow .dv{font:11.5px/1 var(--mono);font-variant-numeric:tabular-nums;color:var(--ink-3);
+  text-align:right;white-space:nowrap}
+.drow .stall{color:var(--danger);font-weight:600}
+.scrollbox{max-height:450px;overflow:auto;padding-right:6px}
+.sweeptiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
+.sweeptiles button{
+  position:relative;display:block;padding:0;aspect-ratio:1;overflow:hidden;cursor:zoom-in;
+  background:var(--well);border:1px solid var(--line);border-radius:var(--r-sm);
+}
+.sweeptiles button:hover{border-color:var(--line-2)}
+.sweeptiles button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.sweeptiles img{width:100%;height:100%;object-fit:contain;display:block}
+.sweeptiles .badge{
+  position:absolute;left:4px;top:4px;padding:1px 5px;border-radius:3px;
+  background:rgba(5,7,10,.78);color:var(--acc);font:600 10.5px/1.4 var(--mono);
+}
+.sweepcmds .cmdrow{display:grid;grid-template-columns:88px minmax(0,1fr) auto;gap:10px;
+  align-items:center;margin-top:8px}
+code.cmd{
+  display:block;overflow-x:auto;white-space:pre;padding:6px 9px;
+  font:11.5px/1.45 var(--mono);color:var(--ink);background:var(--well);
+  border:1px solid var(--line-soft);border-radius:var(--r-sm);
+}
+.sweepcmds .cmdnote{margin:3px 0 4px 98px}
+
+/* ── sweep sample ──────────────────────────────────────────────────────── */
+.samplebar{margin-bottom:14px}
+.samplebar .filters{margin-bottom:10px}
+.samplebar input[type=number]{
+  background:var(--raised);color:var(--ink);border:1px solid var(--line-2);box-shadow:var(--lift);
+  border-radius:var(--r-sm);height:var(--ctl-h);width:72px;padding:0 7px;
+  font:12.5px/1 var(--mono);font-variant-numeric:tabular-nums;
+}
+.samplebar .field{display:inline-flex;align-items:center;gap:6px}
+.samplebar .field.off{opacity:.45}
+.sampleline{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;margin:4px 0 8px}
+.sampleline .readout{text-align:left;font-size:12.5px;color:var(--ink);white-space:normal;overflow:visible}
+.samplebar .note:last-child{margin-bottom:0}
+.samplegrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px 10px}
+.scard{
+  display:flex;flex-direction:column;gap:5px;min-width:0;padding:0;border:0;background:none;
+  color:inherit;font:inherit;text-align:left;cursor:zoom-in;
+}
+.swell{
+  position:relative;display:block;aspect-ratio:1;overflow:hidden;
+  background:var(--well);border:1px solid var(--line);border-radius:var(--r-sm);
+}
+.scard:hover .swell{border-color:var(--line-2)}
+.scard:focus-visible{outline:none}
+.scard:focus-visible .swell{outline:2px solid var(--acc);outline-offset:2px}
+.swell img{width:100%;height:100%;object-fit:contain;display:block}
+.swell.gone img{visibility:hidden}
+.swell.gone::after,.swell.wait::after{
+  content:"photo not on disk";position:absolute;inset:0;display:grid;place-items:center;
+  font:11px/1.3 var(--mono);color:var(--ink-3);
+}
+.swell.wait::after{content:"loading…"}
+.sbadge{
+  position:absolute;left:4px;display:inline-flex;align-items:center;gap:5px;
+  padding:1px 5px;border-radius:3px;background:rgba(5,7,10,.78);
+  font:600 10.5px/1.4 var(--mono);color:var(--ink);
+}
+.sbadge.det{top:4px;color:var(--acc)}
+.sbadge.gate{bottom:4px}
+.sbadge .dot{width:7px;height:7px}
+.sbadge.cat .dot{color:var(--cat)}
+.sbadge.not .dot{background:transparent;box-shadow:inset 0 0 0 1.5px var(--ink-3)}
+.splace{
+  padding:0 2px;font-size:11.5px;color:var(--ink-2);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.sampleempty{
+  margin:0;padding:34px 20px;text-align:center;color:var(--ink-2);font-size:12.5px;
+  border:1px dashed var(--line);border-radius:var(--r);
+}
+/* the frame viewer's bar carries a sentence and three buttons: on a narrow
+   screen it wraps instead of pushing Close off the edge */
+#q-full .toolrow{flex-wrap:wrap;height:auto;row-gap:6px;margin-bottom:10px}
+#q-full .toolrow .sh{flex:1 1 240px;line-height:1.5}
+#q-full-img.wait{min-height:38vh}
+
+/* ── models ────────────────────────────────────────────────────────────── */
+.modelbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:0 0 14px}
+.mcard{display:flex;flex-direction:column;gap:12px;min-width:0}
+.mcard>.sh{margin-bottom:0}
+.mcard>*{margin-top:0;margin-bottom:0}
+.mname{margin:0;font-size:15px;font-weight:600;line-height:1.35;color:var(--ink);overflow-wrap:anywhere}
+.mcard .msha{cursor:help}
+.mscores{
+  list-style:none;margin:0;padding:10px 0 0;display:grid;gap:8px 16px;
+  grid-template-columns:repeat(auto-fit,minmax(130px,1fr));border-top:1px solid var(--line-soft);
+}
+.mscores li{display:flex;flex-direction:column;gap:1px;min-width:0}
+.mscores .mval{font-size:19px;font-weight:600;color:var(--ink);line-height:1.2}
+.mscores .mof{font:400 10.5px/1 var(--mono);color:var(--ink-3);white-space:nowrap}
+.mscores .mlab{font-size:11.5px;color:var(--ink-2)}
+.mtests{margin-top:-6px}
+.mactions{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.mactions .btn{text-decoration:none}
+
+/* the drop target is the demo's only control, so it is large and says what
+   it wants; the dashed edge is the one place this page uses one */
+.mdrop{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+  min-height:112px;padding:16px 14px;text-align:center;cursor:pointer;
+  background:var(--well);border:1.5px dashed var(--line-2);border-radius:var(--r);
+  color:var(--ink-2);font-size:12px;transition:border-color .12s,background-color .12s;
+}
+.mdrop b{font-size:13.5px;font-weight:600;color:var(--ink)}
+.mdrop .mhow{color:var(--ink-3);font-size:11.5px}
+.mdrop:hover,.mdrop.over{border-color:var(--acc);background:var(--acc-dim)}
+.mdrop.over{border-style:solid}
+.mdrop.off{cursor:progress;opacity:.5;pointer-events:none}
+.mstatus{margin:0;font:12px/1.45 var(--mono);color:var(--acc)}
+.mcard.running .mstatus::before{
+  content:"";display:inline-block;width:8px;height:8px;margin-right:8px;border-radius:50%;
+  background:var(--acc);animation:mpulse 1s ease-in-out infinite;
+}
+.mstatus.bad{color:var(--danger)}
+@keyframes mpulse{50%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.mcard.running .mstatus::before{animation:none}}
+
+.mresult{display:flex;flex-direction:column;gap:10px;min-width:0}
+.mresult>*{margin:0}
+.mline{font-size:12.5px;color:var(--ink);line-height:1.5}
+.mmin{display:inline-flex;align-items:center;gap:6px;align-self:flex-start}
+.mmin input{
+  width:74px;height:var(--ctl-h-sm);padding:0 6px;font:12px var(--mono);color:var(--ink);
+  background:var(--raised);border:1px solid var(--line-2);border-radius:var(--r-sm);
+}
+.mmin input:focus{border-color:var(--acc);outline:none}
+.mzoom{display:block;width:100%;padding:0;border:0;background:none;cursor:zoom-in;color:inherit;font:inherit}
+.mzoom:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.mstage{
+  position:relative;display:block;width:100%;overflow:hidden;
+  background:var(--well);border:1px solid var(--line);border-radius:var(--r-sm);
+}
+.mstage img{display:block;width:100%;height:auto}
+/* a cat 60 px wide in an 8,000 px panorama is a few pixels here: the box
+   never draws smaller than something the eye can find */
+.mbox{
+  position:absolute;box-sizing:border-box;min-width:9px;min-height:9px;pointer-events:none;
+  border:2px solid var(--acc);border-radius:2px;box-shadow:0 0 0 1px rgba(5,7,10,.7);
+}
+.mbox.cat{border-color:var(--cat)}
+.mbox.not{border-color:var(--ink-2);border-style:dashed}
+.mbox.hot{box-shadow:0 0 0 1px rgba(5,7,10,.7),0 0 0 5px rgba(255,255,255,.55)}
+.mtag{
+  position:absolute;left:-2px;bottom:calc(100% + 2px);padding:0 4px;border-radius:2px;white-space:nowrap;
+  background:rgba(5,7,10,.82);font:600 10px/1.5 var(--mono);color:var(--acc);
+}
+.mbox.cat .mtag{color:var(--cat)}
+.mbox.not .mtag{color:var(--ink-2)}
+.mchips{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.mchips:empty{display:none}
+.mchip{
+  padding:1px 7px;border:1px solid var(--line);border-radius:10px;background:var(--raised);
+  font:11px/1.6 var(--mono);color:var(--ink-2);cursor:default;
+}
+.mchip:hover,.mchip:focus-visible{border-color:var(--acc);color:var(--acc);outline:none}
+.mcrops{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px 8px}
+.mcrop{margin:0;display:flex;flex-direction:column;gap:4px;min-width:0}
+.mcrop.cat .swell{border-color:var(--cat)}
+.mhint{margin:0;font-size:11.5px;line-height:1.45;color:var(--ink-3)}
+.mfoot{margin:16px 0 0;max-width:92ch}
+#m-full .toolrow{flex-wrap:wrap;height:auto;row-gap:6px;margin-bottom:10px}
+#m-full-stage .mstage{margin:0 auto}
+#m-full-stage .mstage img{width:100%;height:100%;max-height:none;border-radius:0}
+
+/* ── datasets: the training sets ───────────────────────────────────────── */
+.dsets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px;align-items:start}
+@media (max-width:760px){.dsets{grid-template-columns:minmax(0,1fr)}}
+.dcol{display:flex;flex-direction:column;gap:10px;min-width:0}
+.dset{
+  display:flex;flex-direction:column;gap:9px;min-width:0;
+  border:1px solid var(--line);border-radius:var(--r);padding:12px 13px;background:var(--raised);
+}
+.dset>*{margin-top:0;margin-bottom:0}
+.dset>.micro{margin-top:3px}
+.dhead{display:flex;align-items:center;flex-wrap:wrap;gap:6px 9px}
+.dset code{font-size:11.5px;color:var(--ink);overflow-wrap:anywhere}
+.dlist{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:5px;
+  font-size:12px;line-height:1.45;color:var(--ink-2)}
+ol.dlist{list-style:decimal;padding-left:18px}
+.dlist li.on{color:var(--ink)}
+.dsteps summary{cursor:pointer;font-size:12px;color:var(--ink-2)}
+.dsteps summary:hover{color:var(--ink)}
+.dsteps[open] summary{margin-bottom:8px}
+
+/* ── sweep: a switch of store takes seconds to answer ──────────────────── */
+.tag.busy{display:inline-flex;align-items:center;gap:6px}
+.tag.busy::before{
+  content:"";width:8px;height:8px;border-radius:50%;flex:0 0 auto;
+  border:2px solid currentColor;border-right-color:transparent;animation:sspin .8s linear infinite;
+}
+@keyframes sspin{to{transform:rotate(360deg)}}
+.sweepstage.reloading,.sweeptiles.reloading{opacity:.38;transition:opacity .12s}
+.sweepstage.reloading{pointer-events:none}
+@media (prefers-reduced-motion:reduce){
+  .tag.busy::before{animation:none}
+  .sweepstage.reloading,.sweeptiles.reloading{transition:none}
+}

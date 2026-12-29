@@ -327,6 +327,335 @@ On the live corpus it placed 22,127 of 22,374 in about a second; the remaining
 A database that has never been backfilled still works: every consumer treats a
 NULL position as "not known", and `/map` draws an empty world.
 
+#### The detector's cats
+
+The candidates are what people review. The sweep answers a different question:
+where did a detector find cats across every photo it swept. `/map` shows that
+as a **layer** of its own, one per detector generation, and opens on the newest.
+
+A store is a layer once this has run for it:
+
+    CATSWEEP_STORE=<abs path>/data/sweep_v2 \
+        <dashboard python> tools/catsweep/catmap.py build
+
+It takes the cats (detector hits the cat gate passed, `gate-*.parquet` label
+`cat`), joins them to `data/meta/ga_meta.parquet` on `image_id` for the
+position and to `pts_country.parquet` for the country, and writes
+`gate/map_cats.parquet` and `gate/map_cats.json` into the store.
+`catreview/catmap.py` lists every store that has both and bins one on request:
+`/api/map?layer=<store key>&bin=&bbox=`, the same reply shape as the candidates'
+map plus a `layer` block, so the page draws both with one function. `catmap.py
+remove` deletes the two files and the layer is gone: there is no other switch.
+A 300,000-frame sample store is never offered.
+
+On the page a layer is drawn in violet, not the green of a confirmed cat: the
+two are different claims and nobody has checked the detector's. The queue and
+"only mine" controls are disabled while a layer is shown, since neither applies,
+and the by-country table has one column. Cats in a photo with no recorded
+position (491 of gen 2's 76,012) stay in the file and are left off the map; the
+panel counts them. A position on a coastline cell the country lookup leaves
+empty takes the nearest named cell within 0.05°.
+
+The page's script is served without a restart and the template is not, so
+`map.js` keeps working against the old page: it reads the layer from the
+`show` selector's own options and never requires the new table-head id.
+
+### Datasets
+
+`/datasets` has two parts: the label export, and the training sets of the two
+models (next section).
+
+The first is the page in front of `export.export_all`, the label export. It
+answers the two questions you have before pressing the button and then presses
+it for you:
+
+* **What an export now would contain**, computed from the database rather than
+  by dry-running one — the labels, the class mix, how the sequences split.
+* **What the previous ones contained**, read from each export's own
+  `export_report_<date>.json`. That file *is* the registry: it carries every
+  count, path and parameter of the run that produced it, so nothing has to
+  infer a dataset from the shape of a directory. A report outlives its
+  products, so an export whose `crops_<date>/` was deleted to reclaim disk is
+  still a row, marked `report only` — the report is then the only record that
+  the export happened.
+
+Two things are reported **before** the build that the report can only state
+afterwards, as a number, once the artefact already exists and looks fine:
+
+* **The detection layout will be empty** whenever no `frame_boxes` task has
+  been reviewed. `yolo_<date>/` is built only from those labels, so it comes
+  out as four empty directories beside a `dataset.yaml` that looks valid, and a
+  trainer pointed at it reports a dataset error rather than the reason.
+* **A drive holding source frames is missing.** A reviewer-corrected crop has
+  to be re-cut from its frame, and the frames live on four external drives.
+  With one unmounted, those re-cuts silently degrade to a link of the
+  detector's original rectangle and are counted only as `n_recut_failed`.
+  Reachability is rolled up per mount, because drives disappear, not grid
+  cells.
+
+The build runs as a **detached job**, not inside the request. `POST
+/api/export` still exists and still runs inline — the CLI and the overview
+button use it — but a real export here is roughly 15,400 symlinks and a hundred
+crop re-cuts off four drives, and this site is served through a Cloudflare
+tunnel whose origin timeout cuts that request off long before it finishes: the
+browser gets an error for work that is still running and still writing.
+
+### The training sets: detector and cat gate
+
+The second panel of `/datasets` shows what the cat detector and the cat gate
+were trained on, one column per model, newest first. It is read off the record
+each build leaves (`catreview/datasets.py`, `model_sets`); the dashboard keeps
+no list of its own, and **nothing on the page builds a set**. A set has had
+four shapes so far, and each is found by its record:
+
+| model | shape | record the page reads | built by |
+|---|---|---|---|
+| detector | tiles and whole frames, classes cat and dog | `data/detect/<name>/tiles_manifest.json` | `tools/catdet/build_catdet_tiles.py` (`facts`, `tests`, `plan`, `cut`, `pack-tests`) |
+| detector | other-animals add-on to a tile set | `data/detect/<name>_animals/<name>/animals_manifest.json` | `tools/catdet/build_catdet_animals.py` |
+| detector | whole frames at 1280, one class | `data/detect/catdet_vN/build_report.json` | `tools/catdet/build_catdet.py` |
+| gate | pack of crops, kept outside the repository | `data/gate/<name>.pack.json` | `tools/catgate/build_gate2.py` (`facts`, `tests`, `rows`, `cut`, `pack`, `local`) |
+| gate | crops of the first dog detector's boxes | `data/gate/catbin_vN/build_report.json` | `tools/catgate/build_catgate.py` |
+
+The newest sets are the ones the last training used: `catdet_tiles_v2` with its
+other-animals add-on for the detector (`catdet_v2_20261212`), and the pack
+`catgate2_20261214` for the second cat gate. Each card gives the set's counts,
+its frozen tests, the runs trained on it, and the stages that built it.
+
+* **A gate pack is large and lives wherever `pack --out` pointed**, so the
+  repository holds only its record. Write one with the builder's own last step:
+
+      tools/catgate/build_gate2.py local --stage STAGE --pack PACK_DIR \
+          --out data/gate/<name>.pack.json
+
+  The page reads `pack` and `tests` from it. Two keys may be added by hand:
+  `pack.created` (the day the pack was built; `built` is the day the record was
+  written) and `trained` (`what`, `in_use`, `note`): a sentence on what was
+  trained on the pack, shown as it is, for a run that is not under
+  `models/runs/`.
+* **Which run was trained on a set** is read from the runs: a run's
+  `SOURCE.json` (`trained_on` opens with the set's name), a
+  `<run>.catdet_build_report.json` or `<run>.catbin_build_report.json` filed
+  beside a run (its `build_id`), and a cross-validation's `folds.json`
+  (`pool.dataset_build_id`). **Which sweep a run served** is read from each
+  full sweep store's `catsweep.json`.
+* A frozen-test file is megabytes of items, so its counts are kept against the
+  file's modification time; the page polls and does not parse it again.
+* A directory whose name starts with a dot is a build in progress and is not
+  listed.
+
+The **Training tab is gone** (2026-12-27). Models are trained on rented
+machines with the kits in `tools/catdet/cloud/` and `tools/catgate/cloud/`,
+not started from this dashboard, so `/training`, every `/api/train/...` route
+and the `train` job lane were removed, and with them the **Build vN** button
+(`/api/datasets/build-version`): it built `catdet_vN` + `catbin_vN`, the first
+generation's shape, which the last training did not use. That builder,
+`tools/catdet/build_version.py`, and the two local trainers
+(`train_catdet.py --run`, `train_catgate_dino.py`) are still command-line
+programs. The models a sweep ran with, their scores and a demo of each are on
+the Models page.
+
+The older reviewed-crop tile set (`run_dashboard.py build-detect`,
+`catreview/detect_build.py`, `data/detect/human_<date>/`) is still a CLI and
+is not on the page.
+
+#### How the export job is launched
+
+The export is a separate program started under this dashboard's own
+interpreter. It is handed to the **systemd user manager** as a transient
+service rather than started as a child of this process. Two reasons:
+
+* It does not inherit this unit's mount namespace. The service runs with
+  `ProtectHome=read-only` and `PrivateTmp=yes`. `systemd-run --scope` would
+  **not** have helped — a scope registers a process this one forked, so the
+  sandbox follows it. A transient service escapes it, because the user manager
+  is the one that forks it.
+* It lands in `/user.slice/…/app.slice/`, while this dashboard is in
+  `/system.slice/street-cats-dashboard.service`. Different branches, so the
+  unit's `KillMode=control-group` cannot reach it and `systemctl restart
+  street-cats-dashboard` does not kill an export half-way.
+
+`XDG_RUNTIME_DIR` is not set for a System service with `User=`, so the job
+runner supplies it from the uid; without one, `systemd-run --user` cannot find
+the user bus. If the user manager cannot be reached the job still starts, as a
+plain orphaned process group, and both the record and the page say
+`not detached` — that is a real difference an operator needs before restarting
+the service, so it is reported rather than papered over.
+
+There is **one job per lane**, and one lane, `export`. A second job is refused
+rather than queued: there is one export directory, and a queue implies
+something will come along later to run the next item. The lane is claimed
+under an exclusive `flock`, not a check-then-act, so two admins — or one
+double-click that beats the button's disabled flag — cannot both start one.
+
+Liveness is **three facts, never a pid**: the boot id, the pid, and that pid's
+own start time out of `/proc/<pid>/stat`. A pid alone is a lie after a reboot
+or after the number is reused. When the job is a systemd unit the user manager
+is asked as well, and it is authoritative.
+
+A job may print `PROGRESS <done> <total> <what>` on a line of its own and the
+page draws a bar from it. Deliberately a convention, not an interface: a tool
+that never prints one simply cannot be drawn as a bar, and nothing else
+changes.
+
+Everything about a job is on disk under `data/jobs/<id>/` — the record, the
+log, the exit status — so the dashboard learns what is happening by reading
+rather than by remembering, and restarting it costs nothing. The same records
+are readable from the command line, which matters when the dashboard is the
+thing that is wrong:
+
+    run_dashboard.py jobs                 # what has run, and who holds the lane
+    run_dashboard.py jobs --log  <id>     # the whole log
+    run_dashboard.py jobs --cancel <id>   # signal the process group, then the unit
+    run_dashboard.py jobs --forget <id>   # drop a finished job's record
+
+### Sweep
+
+`/sweep` monitors the gen-1 cat detector sweep (`tools/catsweep/`, see its
+README). It is the cats copy of the dog dashboard's "Model sweeps" panel. It
+only reads: the sweep is started from a terminal with `catsweep.py run` and
+stopped with Ctrl+C. The page shows the three commands with copy buttons.
+
+* **Before any run** the page draws from the frozen worklist in
+  `data/sweep/worklist/gen=0001/_dirs.json`. That gives the total, the folders
+  and shards, and the frame counts per drive and per region, which are the
+  same denominators the sweep publishes once it starts. A repo where
+  `catsweep.py init` has not run shows "not set up" and the init command.
+* **While it runs** the page reads `data/sweep/status.json`, rewritten every
+  5 s. It shows Complete, Processed, ETA, frames with a cat, img/s now (with a
+  sparkline) and img/s sustained. Below those are a bar per drive and per
+  region, errors, GPU, and a strip of the newest detector hits.
+  * A status younger than 120 s that says `running` counts as live only if a
+    `catsweep.py run` process exists. If none does, the pill reads "status says
+    running, no process".
+  * A stopped sweep keeps its totals and drops its rates, ETA and GPU.
+* **Detector hits are counted at the detector's count threshold**
+  (`catsweep.json`, 0.4727), never at the 0.05 floor every box is stored at.
+  A hit is not a cat yet: on the open stream the detector also fires on dogs
+  and livestock. In the 2,000-frame trial, the cat gate kept 13 of 87 hit
+  boxes. The page says "detector hits" everywhere for that reason.
+  * The frames count comes from each img part's `max_conf` column, and the
+    boxes count from each det part's `conf`.
+  * Both are read incrementally and cached by file mtime, with at most 1.5 s of
+    reading per request. A cold cache therefore fills over a few polls, and
+    the card says "counting (k of n files)" until it has.
+* **The live strip** shows a random 24 of the threshold-passing boxes in the
+  40 newest det parts. A tile asks for its crop by a key the server issued
+  (`/api/sweep/crop?key=`). The frame path is the server's own and must still
+  pass `path_allowed`. No store path or drive root is ever sent to the
+  browser.
+* **Cat gate stage:** the second tab, written by
+  `tools/catsweep/catgate_sweep.py`. It reads `data/sweep/gate/plan.json`, the
+  `gate-*.parquet` shards and `progress.json`.
+  * The counts come from the shards, cached by mtime: boxes judged, cat frames
+    (distinct image IDs), cat boxes and errors.
+  * "Running" means the progress file says `running` and was written in the
+    last 30 s.
+  * Until the gate is planned the tab says so. A plan made with `--partial`
+    while the sweep was still going is flagged as such.
+
+A second detector generation sweeps into a store of its own, `data/sweep_<name>/`
+(`tools/catsweep/catsweep_trial.py`). The tab lists every such store that has a
+`catsweep.json` as a button (Gen 1, Gen 2, ...), opens on the one a sweep is
+writing, and takes `?store=<name>` on the page and on both API routes; a name
+the server does not know falls back to that default.
+
+`/sweep`, `/api/sweep/overview`, `/api/sweep/recent` and `/api/sweep/crop` are
+staff-only, and the nav link appears only for staff. A new route needs a
+service restart to go live (see Deploying a change); the static files do not.
+
+#### Sweep sample
+
+`/sweep/sample` draws a random handful of a store's boxes to check by eye.
+The sweep keeps its boxes in thousands of shard parts and the gate keeps its
+verdicts apart from them, so the page reads an index instead. A store is
+offered once this has run for it (about a minute):
+
+    CATSWEEP_STORE=<abs path>/data/sweep_v2 \
+        <dashboard python> tools/catsweep/catsample.py build
+
+It writes `sample/boxes.arrow` (one row per distinct box: the box, the
+detector's score, the gate's score and verdict, the country) and
+`sample/boxes.json` into the store. `catreview/sweepsample.py` maps the
+`.arrow` file into memory rather than loading it. `catsample.py remove`
+deletes both; a 300,000-frame sample store is never offered. Rebuild after the
+sweep or the gate has written more: the page says when the store was written to
+after its index.
+
+The filters, all in the address bar so a link shows the same handful:
+
+* **detector generation** (`store`), one button per indexed store;
+* **results from** (`kind`): the cat gate's cats, its not-cats, both, every box
+  the detector stored, or the boxes the gate never saw (those under its floor);
+* **detector score** and **gate score** ranges (`det_lo`, `det_hi`, `gate_lo`,
+  `gate_hi`); a gate range leaves out boxes the gate never judged;
+* **country** (`country`, an ISO3 code or `none`), listed with counts under the
+  other filters;
+* **sort** (`sort`): random, or by either score in either direction. Sorting
+  orders the boxes drawn. It does not pick the top of the whole store: for the
+  extremes, narrow the score range;
+* **show** (`n`): 24, 48, 96 or 192; and `seed`, which "New sample" changes.
+
+`/api/sweep/sample` answers all of it in one reply. A picture is asked for by
+store, row of the index and the index's stamp (`/api/sweep/sample/crop`,
+`view=context` for the frame with the box outlined); the row is looked up on
+the server, the path must pass `path_allowed`, and a row from an index that has
+since been rebuilt is refused (410). No path, drive or cell is sent to the
+browser. The page and both routes are staff-only.
+
+#### Models
+
+`/models` (staff-only) shows the two models each sweep ran with: the detector
+and the cat gate. Nothing is chosen on this page. A generation is a sweep
+store, and its models are the ones its `catsweep.json` names, so the page
+follows whatever the sweeps actually used. The newest generation opens first;
+`?gen=` opens another.
+
+Each model has a card with its file, size, checksum, the settings the sweep ran
+it at and what the sweep found. Test scores are shown when a report for exactly
+those weights is on disk: for a detector, `models/runs/*/frozen_tests/*.json`
+matched by the weights' SHA-256; for the gate, its arm in the cross-validation
+`summary.json`.
+
+**Download.** `/api/models/download?gen=&slot=detector|gate`. The detector is
+its `.pt` file as it is. The gate is a `.tar`, built as it is sent, of
+`trainable.pt`, `config.json`, `summary.json`, `parity.json` and a short
+README; it does not include the DINOv3 backbone, which the README names. A
+model is asked for by generation and slot, never by path, and the file a store
+names must resolve inside `models/` (a symlink that leaves it is refused).
+
+**Demo.** Drop a picture on a card (JPEG, PNG or WebP, up to 25 MB). The
+detector's demo draws its boxes, with a control for the lowest score to show.
+The gate's demo runs that generation's detector first, sends the boxes at or
+above the store's `count_conf` to the gate (at most 24), and shows the crop the
+gate saw of each with its score. When the detector finds nothing to send, the
+gate scores the whole picture and the page says so.
+
+A demo is `tools/catdemo/catdemo.py`, started under the model's own interpreter
+(`sweep_python` from the store's `catsweep_local.json`, `dino_python` from
+`data/gate/catgate_cv_local.json`) for one picture and gone when it has
+answered. Nothing stays loaded. The rules it runs under:
+
+* one demo at a time; a second is refused (409) until the first has finished;
+* it uses the GPU only when the card has the stage's allowance plus 4,000 MiB
+  free at that moment (allowance: detector 2,400 MiB, gate 3,800 MiB; measured
+  peaks 1,018 and 3,068), and the process is capped at that allowance, so a
+  demo that needs more fails by itself rather than crowding another job;
+* otherwise, and whenever a GPU run fails, it runs on the CPU. Set
+  `CATDASH_DEMO_DEVICE=cpu` in the service's environment to keep every demo
+  off the GPU;
+* a stage is stopped after 240 s;
+* the uploaded picture lives in a temporary folder for the length of the run;
+  the last six results are kept in memory, pictures included, and are gone on
+  restart.
+
+Measured on an 8,000 x 4,000 panorama: detector about 13 s on the GPU and 23 s
+on the CPU; gate demo (detector, then gate) about 33 s on the GPU and about a
+minute on the CPU. Most of that is starting Python and loading the model.
+
+The demo runs the `.pt` weights where the sweep ran a TensorRT engine built
+from them, and on the CPU the gate runs in full precision, so a score can
+differ from the sweep's in the second decimal.
+
 ### Backups
 
     run_dashboard.py backup [--out DIR]

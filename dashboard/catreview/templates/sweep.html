@@ -1,0 +1,131 @@
+{% extends "base.html" %}{% block title %}catreview · sweep{% endblock %}
+{% block body %}
+<h1>Sweep</h1>
+<p class="sub">The cat detector over every ground-animal frame the harvest kept: the dog sweep's own
+  frozen worklist of 32.5 million frames, run by the dog repo's <code>sweep.py</code> into this
+  repo's store, <code>data/sweep/</code>. Every box is stored from conf 0.05; a <b>detector hit</b> is a
+  frame with a box at the detector's count threshold. Hits are not cats yet: on the open stream the
+  detector also fires on dogs and livestock, and the cat gate (second tab) decides which hits are
+  cats. Each detector generation has a store of its own; when there is more than one, pick it
+  below. This page only reads; the sweep is started and stopped from a terminal.</p>
+
+<div class="filters sweepbar">
+  <div class="segmented" role="tablist" aria-label="Detector" id="s-stores" hidden></div>
+  <div class="segmented" role="tablist" aria-label="Stage">
+    <button class="btn on" type="button" role="tab" aria-selected="true" data-stage="detect"
+            id="s-tab-detect">Detector</button>
+    <button class="btn" type="button" role="tab" aria-selected="false" data-stage="gate"
+            id="s-tab-gate">Cat gate</button>
+  </div>
+  <span id="s-state" class="tag quiet">—</span>
+  <span id="s-readout" class="readout"></span>
+  <span class="grow"></span>
+  <span id="s-updated" class="micro"></span>
+</div>
+
+<section id="s-detect" class="sweepstage">
+  <div class="panel">
+    <div class="sh">detector <span class="grow"></span><span id="s-model" class="smodel"></span></div>
+    <div class="kpis">
+      <div class="kpi lead"><div class="k">Complete</div><div class="v" id="s-pct">—</div>
+        <div class="f" id="s-pctf"></div></div>
+      <div class="kpi"><div class="k">Processed</div><div class="v" id="s-done">—</div>
+        <div class="f" id="s-donef"></div></div>
+      <div class="kpi"><div class="k">ETA</div><div class="v" id="s-eta">—</div>
+        <div class="f" id="s-etaf"></div></div>
+      <div class="kpi"><div class="k">Detector hits</div><div class="v" id="s-cats">—</div>
+        <div class="f" id="s-catsf"></div></div>
+      <div class="kpi spk"><div class="spark" id="s-spark" aria-hidden="true"></div>
+        <div class="k">img/s now</div><div class="v" id="s-now">—</div>
+        <div class="f">last minute</div></div>
+      <div class="kpi"><div class="k">img/s sustained</div><div class="v" id="s-sus">—</div>
+        <div class="f">last 15 minutes</div></div>
+    </div>
+    <div class="bigbar" role="progressbar" aria-labelledby="s-pct" aria-valuemin="0"
+         aria-valuemax="100" id="s-bar"><i id="s-fill"></i></div>
+    <p class="note" id="s-count"></p>
+    <p class="note" id="s-run"></p>
+  </div>
+
+  <div class="grid">
+    <div class="panel g6">
+      <div class="sh">per drive</div>
+      <div class="drows" id="s-drives"></div>
+    </div>
+    <div class="panel g6">
+      <div class="sh" id="s-regionsh">per region</div>
+      <div class="drows scrollbox" id="s-regions"></div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="panel g6">
+      <div class="sh">errors</div>
+      <div id="s-errs"></div>
+    </div>
+    <div class="panel g6">
+      <div class="sh">machine</div>
+      <dl class="kv" id="s-meta"></dl>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="sh">live detector hits <span class="grow"></span>
+      <button class="btn ghost" type="button" id="s-shuffle">Shuffle</button></div>
+    <p class="note" id="s-tilesnote"></p>
+    <div class="sweeptiles" id="s-tiles"></div>
+  </div>
+</section>
+
+<section id="s-gate" class="sweepstage" hidden>
+  <div class="panel">
+    <div class="sh">cat gate <span class="grow"></span><span id="g-model" class="smodel"></span></div>
+    <div class="kpis">
+      <div class="kpi lead"><div class="k">Complete</div><div class="v" id="g-pct">—</div>
+        <div class="f" id="g-pctf"></div></div>
+      <div class="kpi"><div class="k">Judged</div><div class="v" id="g-done">—</div>
+        <div class="f" id="g-donef"></div></div>
+      <div class="kpi"><div class="k">Cat frames</div><div class="v" id="g-cats">—</div>
+        <div class="f" id="g-catsf">distinct frames</div></div>
+      <div class="kpi"><div class="k">Cat boxes</div><div class="v" id="g-catb">—</div>
+        <div class="f" id="g-catbf"></div></div>
+      <div class="kpi"><div class="k">Errors</div><div class="v" id="g-errs">—</div>
+        <div class="f">unreadable or skipped</div></div>
+      <div class="kpi"><div class="k">boxes/s</div><div class="v" id="g-rate">—</div>
+        <div class="f">while running</div></div>
+    </div>
+    <div class="bigbar" role="progressbar" aria-labelledby="g-pct" aria-valuemin="0"
+         aria-valuemax="100" id="g-bar"><i id="g-fill"></i></div>
+    <p class="note" id="g-note"></p>
+  </div>
+</section>
+
+<div class="panel sweepcmds" id="s-cmds">
+  <div class="sh">from a terminal</div>
+  <p class="note">The sweep resumes where it stopped: Ctrl+C (or stopping its tmux window) commits
+    every finished part, and the same <b>run</b> command picks up from there. One store, one model:
+    <code>run</code> refuses an engine whose sha256 is not the one <code>init</code> pinned.</p>
+  {% for name, cmd, what in cmds %}
+  <div class="cmdrow">
+    <span class="micro">{{ name }}</span>
+    <code class="cmd">{{ cmd }}</code>
+    <button class="btn copy" type="button" data-copy="{{ cmd }}">Copy</button>
+  </div>
+  <p class="note cmdnote">{{ what }}</p>
+  {% endfor %}
+</div>
+
+<div id="s-full" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="s-full-cap">
+  <div class="modalinner wide">
+    <div class="toolrow">
+      <div class="sh" id="s-full-cap">detection</div>
+      <span class="grow"></span>
+      <button class="btn ghost" type="button" id="s-full-close">Close</button>
+    </div>
+    <img id="s-full-img" alt="">
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ asset('sweep.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,103 @@
+{% extends "base.html" %}{% block title %}catreview · sweep sample{% endblock %}
+{% block body %}
+<h1>Sweep sample</h1>
+<p class="sub">A random handful of what the sweep found, to check by eye. Choose whose results to
+  look at &mdash; every box the <b>detector</b> stored, or what the <b>cat gate</b> made of them
+  &mdash; narrow by either score or by country, and draw again for a fresh handful. Sorting orders
+  the handful drawn; it does not pick the highest-scoring boxes of the whole sweep. Nothing here
+  is saved or labelled.</p>
+
+{% if not sources %}
+<div class="panel">
+  <div class="sh">nothing to sample yet</div>
+  <p class="note">A sweep store is offered here once its boxes have been indexed. From a terminal,
+    in the project folder:</p>
+  <code class="cmd">python tools/catsweep/catsample.py build</code>
+  <p class="note" style="margin-top:10px">Another detector's store: set <code>CATSWEEP_STORE</code>
+    to its folder first, as for the sweep itself. It takes about a minute per store.</p>
+</div>
+{% else %}
+<div class="panel samplebar">
+  <div class="filters">
+    <div class="segmented" role="tablist" aria-label="Detector generation" id="q-stores"
+         {% if sources|length < 2 %}hidden{% endif %}>
+      {% for s in sources %}<button class="btn" type="button" role="tab" aria-selected="false"
+        data-store="{{ s.key }}" title="{{ s.title }}">{{ s.label }}</button>{% endfor %}
+    </div>
+    <label class="field micro">results from
+      <select id="q-kind">
+        <option value="cats">Cat gate · cats</option>
+        <option value="not_cats">Cat gate · not cats</option>
+        <option value="judged">Cat gate · cats and not cats</option>
+        <option value="all">Detector · every box</option>
+        <option value="unjudged">Detector · boxes the gate never saw</option>
+      </select>
+    </label>
+    <label class="field micro">country
+      <select id="q-country"><option value="">all countries</option></select>
+    </label>
+    <label class="field micro">sort
+      <select id="q-sort">
+        <option value="random">random order</option>
+        <option value="det_desc">detector score, high first</option>
+        <option value="det_asc">detector score, low first</option>
+        <option value="gate_desc">gate score, high first</option>
+        <option value="gate_asc">gate score, low first</option>
+      </select>
+    </label>
+    <label class="field micro">show
+      <select id="q-n">
+        {% for n in sizes %}<option value="{{ n }}"{% if n == 48 %} selected{% endif %}>{{ n }}</option>{% endfor %}
+      </select>
+    </label>
+  </div>
+  <div class="filters">
+    <span class="field micro" role="group" aria-label="Detector score">detector score
+      <input type="number" id="q-dlo" min="0" max="1" step="0.05" inputmode="decimal"
+             placeholder="0" aria-label="Detector score, lowest">
+      <span class="to">to</span>
+      <input type="number" id="q-dhi" min="0" max="1" step="0.05" inputmode="decimal"
+             placeholder="1" aria-label="Detector score, highest">
+    </span>
+    <span class="field micro" role="group" aria-label="Gate score" id="q-gatebox">gate score
+      <input type="number" id="q-glo" min="0" max="1" step="0.05" inputmode="decimal"
+             placeholder="0" aria-label="Gate score, lowest">
+      <span class="to">to</span>
+      <input type="number" id="q-ghi" min="0" max="1" step="0.05" inputmode="decimal"
+             placeholder="1" aria-label="Gate score, highest">
+    </span>
+    <span class="grow"></span>
+    <button class="btn ghost" type="button" id="q-reset">Clear filters</button>
+    <button class="btn primary" type="button" id="q-draw">New sample</button>
+  </div>
+  <div class="sampleline">
+    <span id="q-readout" class="readout" role="status" aria-live="polite"></span>
+    <span class="grow"></span>
+    <span id="q-built" class="micro"></span>
+  </div>
+  <p class="note warn" id="q-stale" hidden></p>
+  <p class="note" id="q-about"></p>
+</div>
+
+<div class="samplegrid" id="q-grid"></div>
+<p class="sampleempty" id="q-empty" hidden></p>
+
+<div id="q-full" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="q-full-cap">
+  <div class="modalinner wide">
+    <div class="toolrow">
+      <div class="sh" id="q-full-cap">box</div>
+      <span class="grow"></span>
+      <span class="micro" id="q-full-pos"></span>
+      <button class="btn ghost" type="button" id="q-prev" title="Previous (left arrow)">Previous</button>
+      <button class="btn ghost" type="button" id="q-next" title="Next (right arrow)">Next</button>
+      <button class="btn ghost" type="button" id="q-full-close">Close</button>
+    </div>
+    <img id="q-full-img" alt="">
+    <p class="note" id="q-full-meta" style="margin:10px 0 0"></p>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+{% if sources %}<script src="{{ asset('sweep_sample.js') }}"></script>{% endif %}
+{% endblock %}

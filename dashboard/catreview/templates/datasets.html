@@ -1,0 +1,74 @@
+{% extends "base.html" %}{% block title %}catreview · datasets{% endblock %}
+{% block body %}
+<h1>Datasets</h1>
+<p class="sub">Two things. The <b>label export</b>: what the next one would contain, what the
+  previous ones did, and a button that starts one. It runs as a <b>detached job</b>, not inside
+  this request &mdash; a real export is tens of thousands of links and a hundred crop re-cuts off
+  four drives, and a request that long is cut off by the tunnel while the work carries on
+  writing. And the <b>training sets</b> the cat detector and the cat gate were trained on.</p>
+
+<div class="review">
+  <section class="stage" style="gap:14px">
+    <div class="filters">
+      <label class="field micro">queue
+        <select id="d-queue">
+          <option value="all">all</option>
+          {% for q in queues %}<option value="{{ q.queue_name }}">{{ q.queue_name }}</option>{% endfor %}
+        </select>
+      </label>
+      <label class="field micro">val fraction
+        <input id="d-valfrac" type="number" min="0" max="1" step="0.05" value="0.2" style="width:6em">
+      </label>
+      <label class="field micro"><input type="checkbox" id="d-copy"> copy images instead of linking</label>
+      <span class="grow"></span>
+      <span id="d-readout" class="readout"></span>
+      <button class="btn primary" id="d-build" type="button">Build an export</button>
+    </div>
+
+    <div class="panel">
+      <div class="sh">what an export now would contain</div>
+      <dl id="d-preview" class="kv"></dl>
+      <div id="d-mix"></div>
+    </div>
+
+    <div class="panel advisory" id="d-warnpanel" hidden>
+      <div class="sh">before you build</div>
+      <div id="d-warnings"></div>
+    </div>
+
+    <div class="panel" id="d-jobpanel" hidden>
+      <div class="sh">the export job</div>
+      <div id="d-job"></div>
+    </div>
+
+    <div class="panel">
+      <div class="sh">training sets: detector and cat gate</div>
+      <p class="note">What each model was trained on, newest first, read from the record every
+        build leaves behind. A new set is built from the command line, one stage at a time;
+        nothing on this page starts one. The stages are listed under each set.</p>
+      <div class="dsets" id="d-sets"></div>
+    </div>
+  </section>
+
+  <aside class="rail">
+    <div class="panel">
+      <div class="sh">exports</div>
+      <div class="tblwrap" style="max-height:460px;overflow:auto">
+        <table class="tbl"><thead>
+          <tr><th>date</th><th class="num">labels</th><th class="num">val seq</th><th>products</th></tr>
+        </thead><tbody id="d-exports"></tbody></table>
+      </div>
+      <p class="note" id="d-exportnote"></p>
+    </div>
+    <div class="panel">
+      <div class="sh">where they go</div>
+      <p class="path" id="d-dir"></p>
+    </div>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ asset('charts.js') }}"></script>
+<script src="{{ asset('jobpanel.js') }}"></script>
+<script src="{{ asset('datasets.js') }}"></script>
+{% endblock %}

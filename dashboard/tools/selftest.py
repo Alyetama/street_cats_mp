@@ -98,6 +98,547 @@ def run(root=None, keep=False, bind_port=None):
     for page in ("/", "/review", "/annotations"):
         ck("page %s renders" % page, cl.get(page).status_code == 200)
 
+    # ---- the Sweep tab: a store that does not exist yet, then a small one ----
+    r = cl.get("/api/sweep/overview")
+    j_ = r.get_json() or {}
+    ck("sweep: no store yet still answers, as 'not set up'",
+       r.status_code == 200 and j_.get("state") == "not_initialized"
+       and j_.get("status") is None and j_.get("plan") is None, j_.get("state"))
+    ck("sweep page renders", cl.get("/sweep").status_code == 200)
+    try:
+        import pyarrow as _pa
+        import pyarrow.parquet as _pq
+        from PIL import Image as _Im
+        _sw = Path(cfg.sweep_dir)
+        _fr_root = Path(cfg.root) / "sweepframes"
+        (_fr_root / "Cell_A" / "ground_animal_images").mkdir(parents=True, exist_ok=True)
+        _Im.new("RGB", (400, 300), (90, 90, 90)).save(
+            _fr_root / "Cell_A" / "ground_animal_images" / "111.jpg")
+        _wl = _sw / "worklist" / "gen=0001"
+        _wl.mkdir(parents=True, exist_ok=True)
+        (_wl / "_dirs.json").write_text(json.dumps([
+            {"cell": "Cell_A", "drive": "capybara", "region": "Europe", "root": str(_fr_root),
+             "n_ids": 3, "dir_mtime": 0},
+            {"cell": "Cell_B", "drive": "lynx", "region": "Africa", "root": str(_fr_root),
+             "n_ids": 5, "dir_mtime": 0}]))
+        (_wl / "_meta.json").write_text(json.dumps({"n_shards": 2, "sha256": "ab" * 32}))
+        (_sw / "catsweep.json").write_text(json.dumps({
+            "created": "2026-11-20T00:00:00", "detector": {
+                "name": "catdet test", "engine": "models/engines/x.engine",
+                "engine_sha256": "cd" * 32, "count_conf": 0.5, "store_conf": 0.05},
+            "gate": {"name": "gate test", "threshold": 0.5}}))
+        _o = cl.get("/api/sweep/overview").get_json()
+        ck("sweep: a planned store shows the plan before any run",
+           _o["state"] == "planned" and _o["plan"]["total"] == 8
+           and _o["plan"]["drives"] == {"capybara": 3, "lynx": 5}
+           and _o["plan"]["regions"] == {"Europe": 3, "Africa": 5}, _o.get("plan"))
+        _pd = _sw / "shards" / "gen=0001" / "region=Europe" / "cell=Cell_A" / "drive=capybara"
+        _pd.mkdir(parents=True, exist_ok=True)
+        _pq.write_table(_pa.table({"image_id": _pa.array([111, 112, 113], _pa.uint64()),
+                                   "status": _pa.array([0, 0, 2], _pa.uint8()),
+                                   "max_conf": _pa.array([0.9, 0.2, None], _pa.float32())}),
+                        _pd / "s00000.p000000_000003.img.parquet")
+        _pq.write_table(_pa.table({"image_id": _pa.array([111, 111, 112], _pa.uint64()),
+                                   "det_idx": _pa.array([0, 1, 0], _pa.uint8()),
+                                   "conf": _pa.array([0.9, 0.6, 0.2], _pa.float32()),
+                                   "x1": _pa.array([10, 50, 5], _pa.float32()),
+                                   "y1": _pa.array([10, 50, 5], _pa.float32()),
+                                   "x2": _pa.array([60, 120, 20], _pa.float32()),
+                                   "y2": _pa.array([70, 140, 20], _pa.float32())}),
+                        _pd / "s00000.p000000_000003.det.parquet")
+        (_sw / "status.json").write_text(json.dumps({
+            "run_id": 7, "gen": 1, "state": "running", "ts": time.time(),
+            "imgs_done": 3, "imgs_total": 8, "img_per_sec": {"w60": 1.0, "w900": 1.0},
+            "eta_s": 5, "drives": {"capybara": {"done": 3, "total": 3, "rate": 1.0}},
+            "regions": {"Europe": 100.0, "Africa": 0.0}, "boxes_total": 3, "positives": 2,
+            "gpu": {"util": 50}, "errors": {"decode": 1}}))
+        import catreview.sweep as _swm
+        _swm._cache["listing"] = None          # the 10 s listing TTL, for the test
+        _o = cl.get("/api/sweep/overview").get_json()
+        ck("sweep: hits are counted at the count threshold, not at the store floor",
+           _o["counts"]["frames_hit"] == 1 and _o["counts"]["boxes_hit"] == 2
+           and _o["counts"]["files_total"] == 2 and not _o["counts"]["partial"]
+           and _o["counts"]["rows_by_drive"] == {"capybara": 3}
+           and _o["counts"]["rows_by_region"] == {"Europe": 3}, _o["counts"])
+        ck("sweep: a 'running' status with no process for this store is a sweep that died",
+           not _o["live"] and _o["state"] == "died" and "eta_s" not in _o["status"], _o["state"])
+        _real_pids = _swm._all_pids
+        try:
+            _swm._all_pids = lambda: {os.path.realpath(str(_sw)): [4242]}
+            _o2 = cl.get("/api/sweep/overview").get_json()
+            ck("sweep: a process for this store and a fresh status is running, with its rates",
+               _o2["state"] == "running" and _o2["live"] and _o2["status"].get("eta_s") == 5,
+               _o2["state"])
+            _st = json.loads((_sw / "status.json").read_text())
+            (_sw / "status.json").write_text(json.dumps(dict(_st, ts=time.time() - 3600)))
+            _o2 = cl.get("/api/sweep/overview").get_json()
+            ck("sweep: a process whose status is not fresh yet is starting, not stopped",
+               _o2["state"] == "starting" and not _o2["live"], _o2["state"])
+            (_sw / "status.json").write_text(json.dumps(_st))
+            # a second detector generation: a store of its own beside the first
+            _s2 = _sw.parent / (_sw.name + "_v2")
+            (_s2 / "worklist" / "gen=0001").mkdir(parents=True, exist_ok=True)
+            shutil.copy(_wl / "_dirs.json", _s2 / "worklist" / "gen=0001" / "_dirs.json")
+            (_s2 / "catsweep.json").write_text(json.dumps({
+                "detector": {"name": "catdet_v2_20261212 best.pt", "count_conf": 0.1}}))
+            _a = cl.get("/api/sweep/overview").get_json()
+            _b = cl.get("/api/sweep/overview?store=v2").get_json()
+            ck("sweep: a second store is listed, and the page opens on the one a sweep is writing",
+               [x["key"] for x in _a["stores"]] == ["main", "v2"] and _a["store"] == "main"
+               and _a["stores"][0]["running"] and not _a["stores"][1]["running"]
+               and _a["stores"][1]["label"] == "Gen 2", _a["stores"])
+            ck("sweep: ?store= shows that store's own plan, threshold and state",
+               _b["store"] == "v2" and not _b["main"] and _b["state"] == "planned"
+               and _b["provenance"]["count_conf"] == 0.1 and _b["counts"]["frames_read"] == 0
+               and str(_s2) not in json.dumps(_b), (_b["store"], _b["state"]))
+            ck("sweep: a store name the server does not know falls back, it is never a path",
+               cl.get("/api/sweep/overview?store=../../etc").get_json()["store"] == "main"
+               and cl.get("/api/sweep/overview?store=nope").get_json()["store"] == "main")
+            _swm._all_pids = lambda: {os.path.realpath(str(_s2)): [4243]}
+            _c = cl.get("/api/sweep/overview").get_json()
+            ck("sweep: with the sweep on the second store, the page opens there",
+               _c["store"] == "v2" and _c["pids"] == [4243]
+               and cl.get("/api/sweep/overview?store=main").get_json()["store"] == "main", _c["store"])
+            # the detector's cats on the map: a store is a layer once
+            # tools/catsweep/catmap.py has written its two files, not before
+            ck("map: a store with no map file is not offered as a layer",
+               "sweep:v2" not in cl.get("/map").get_data(as_text=True)
+               and cl.get("/api/map?layer=v2").status_code == 404)
+            (_s2 / "gate").mkdir(exist_ok=True)
+            _pq.write_table(_pa.table({
+                "image_id": _pa.array([901, 902, 903, 904], _pa.uint64()),
+                "det_idx": _pa.array([0, 0, 1, 0], _pa.uint8()),
+                "lon": _pa.array([2.31, 2.38, 100.52, None], _pa.float64()),
+                "lat": _pa.array([48.85, 48.86, 13.75, None], _pa.float64()),
+                "iso3": _pa.array(["FRA", "FRA", None, None], _pa.string()),
+                "conf": _pa.array([0.9, 0.4, 0.2, 0.7], _pa.float32()),
+                "p_cat": _pa.array([0.99, 0.8, 0.6, 0.9], _pa.float32())}),
+                _s2 / "gate" / "map_cats.parquet")
+            ck("map: the parquet alone is not a layer either; it needs its summary",
+               cl.get("/api/map?layer=v2").status_code == 404)
+            (_s2 / "gate" / "map_cats.json").write_text(json.dumps({
+                "cats": 4, "photos": 4, "cats_placed": 3, "cats_without_position": 1,
+                "built": "2026-12-26T22:00:00-0500"}))
+            _lm = cl.get("/api/map?layer=v2&bin=1").get_json()
+            ck("map: a built store is a layer, binned, with the unplaced cat counted and left off",
+               _lm["layer"]["key"] == "v2" and _lm["layer"]["label"] == "Gen 2"
+               and sorted(p_["n"] for p_ in _lm["points"]) == [1, 2]
+               and _lm["coverage"] == {"n_tasks": 4, "n_with_coords": 3}
+               and _lm["layer"]["without_position"] == 1 and _lm["bin_deg"] == 1.0, _lm["points"])
+            ck("map: the layer's countries are counted, and a cat with none says so",
+               _lm["countries"] == [{"iso3": "FRA", "n": 2, "n_cat": 2, "n_labelled": 0}]
+               and _lm["layer"]["without_country"] == 1, _lm["countries"])
+            ck("map: a layer's reply names no photo and no path",
+               not any(k_ in json.dumps(_lm) for k_ in ("901", "image_id", str(_s2))))
+            ck("map: a layer honours the bounding box and clamps the bin like the candidates do",
+               [p_["n"] for p_ in cl.get("/api/map?layer=v2&bin=1&bbox=0,40,10,50")
+                .get_json()["points"]] == [2]
+               and cl.get("/api/map?layer=v2&bin=0.0001").get_json()["bin_deg"] in _lm["bins"]
+               and cl.get("/api/map?layer=v2&bbox=a,b,c,d").status_code == 200)
+            ck("map: a layer name the server does not know is a 404, never a path",
+               cl.get("/api/map?layer=../../etc").status_code == 404
+               and cl.get("/api/map?layer=nope").status_code == 404
+               and cl.get("/api/map?layer=main").status_code == 404)
+            _mh = cl.get("/map").get_data(as_text=True)
+            ck("map: the page offers the layer first and selected, and keeps the candidate views",
+               'value="sweep:v2" selected' in _mh and "Gen 2" in _mh
+               and 'value="cat"' in _mh and 'id="m-chead"' in _mh)
+            ck("map: without a layer argument the reply is the candidates' own, unchanged",
+               "layer" not in cl.get("/api/map?bin=1").get_json())
+            # a random sample of a store's boxes: a store is offered once
+            # tools/catsweep/catsample.py has written its two files, not before
+            ck("sample: with no index the page says how to build one and no store is offered",
+               "catsample.py build" in cl.get("/sweep/sample").get_data(as_text=True)
+               and cl.get("/api/sweep/sample").get_json()["sources"] == []
+               and cl.get("/api/sweep/sample?store=v2").status_code == 404)
+            (_s2 / "sample").mkdir()
+            _bx = _pa.table({
+                "image_id": _pa.array([111, 111, 112, 113, 114], _pa.uint64()),
+                "det_idx": _pa.array([0, 1, 0, 0, 0], _pa.uint8()),
+                "conf": _pa.array([0.9, 0.6, 0.2, 0.07, 0.5], _pa.float32()),
+                "x1": _pa.array([10, 50, 5, 5, 5], _pa.float32()),
+                "y1": _pa.array([10, 50, 5, 5, 5], _pa.float32()),
+                "x2": _pa.array([60, 120, 20, 20, 20], _pa.float32()),
+                "y2": _pa.array([70, 140, 20, 20, 20], _pa.float32()),
+                "pair": _pa.array([0, 0, 0, 1, 1], _pa.uint32()),
+                "iso": _pa.array([1, 1, 2, 0, 2], _pa.uint16()),
+                "p_cat": _pa.array([0.99, 0.2, 0.7, float("nan"), 0.4], _pa.float32()),
+                "verdict": _pa.array([1, 2, 1, 0, 2], _pa.int8())})
+            with _pa.OSFile(str(_s2 / "sample" / "boxes.arrow"), "wb") as _fh:
+                with _pa.ipc.new_file(_fh, _bx.schema) as _w:
+                    _w.write_table(_bx)
+            ck("sample: the index alone is not offered either; it needs its summary",
+               cl.get("/api/sweep/sample?store=v2").status_code == 404)
+            (_s2 / "sample" / "boxes.json").write_text(json.dumps({
+                "built": "2026-12-27T12:00:00-0500", "detector": "catdet_v2_20261212 best.pt",
+                "detector_conf_floor": 0.05, "gate_conf_floor": 0.1, "gate_threshold": 0.5,
+                "boxes": 5, "photos": 4, "judged": 4, "cats": 2, "not_cats": 2, "gate_errors": 0,
+                "pairs": [["Cell_A", "capybara", "Europe"], ["Cell_B", "lynx", "Africa"]],
+                "countries": [["FRA", "France"], ["THA", "Thailand"]]}))
+
+            def _sm(q=""):
+                return cl.get("/api/sweep/sample?store=v2" + q).get_json()
+            _d = cl.get("/api/sweep/sample").get_json()
+            ck("sample: an indexed store is offered, and the page opens on the gate's cats",
+               _d["store"] == "v2" and _d["kind"] == "cats" and _d["total"] == 2
+               and sorted(i_["image_id"] for i_ in _d["items"]) == ["111", "112"]
+               and all(i_["verdict"] == "cat" for i_ in _d["items"])
+               and _d["sources"][0]["label"] == "Gen 2" and _d["info"]["unjudged"] == 1,
+               (_d["store"], _d["total"]))
+            ck("sample: each model's results are a filter of their own",
+               [_sm("&kind=" + k_)["total"] for k_ in ("cats", "not_cats", "judged", "all", "unjudged")]
+               == [2, 2, 4, 5, 1])
+            ck("sample: the detector's score narrows the sample at both ends",
+               _sm("&kind=all&det_lo=0.5")["total"] == 3 and _sm("&kind=all&det_hi=0.2")["total"] == 2
+               and _sm("&kind=all&det_lo=0.2&det_hi=0.6")["total"] == 3)
+            ck("sample: the gate's score does too, and a box the gate never saw has none",
+               _sm("&kind=judged&gate_lo=0.5")["total"] == 2 and _sm("&kind=all&gate_hi=0.5")["total"] == 2
+               and _sm("&kind=unjudged&gate_lo=0.5")["total"] == 1)
+            _th = _sm("&kind=all&country=THA")
+            ck("sample: a country narrows the sample, and the list still counts the others",
+               _th["total"] == 2 and {i_["iso3"] for i_ in _th["items"]} == {"THA"}
+               and _th["items"][0]["country"] == "Thailand"
+               and [(c_["iso3"], c_["n"]) for c_ in _th["countries"]] == [("FRA", 2), ("THA", 2)]
+               and _th["no_country"] == 1 and _sm("&kind=all&country=none")["total"] == 1
+               and _sm("&kind=all&country=ZZZ")["total"] == 0, _th["countries"])
+            ck("sample: sorting orders the boxes drawn by either score, unjudged last",
+               [i_["conf"] for i_ in _sm("&kind=all&sort=det_desc")["items"]] == [0.9, 0.6, 0.5, 0.2, 0.07]
+               and [i_["conf"] for i_ in _sm("&kind=all&sort=det_asc")["items"]] == [0.07, 0.2, 0.5, 0.6, 0.9]
+               and [i_["p_cat"] for i_ in _sm("&kind=all&sort=gate_desc")["items"]] == [0.99, 0.7, 0.4, 0.2, None]
+               and [i_["p_cat"] for i_ in _sm("&kind=all&sort=gate_asc")["items"]] == [0.2, 0.4, 0.7, 0.99, None])
+            ck("sample: a seed draws the same boxes again, and junk arguments fall back",
+               [i_["row"] for i_ in _sm("&kind=all&seed=5")["items"]]
+               == [i_["row"] for i_ in _sm("&kind=all&seed=5")["items"]]
+               and _sm("&kind=all&seed=5")["seed"] == 5
+               and all(_sm("&kind=x&sort=y&n=abc&seed=q&det_lo=nan&det_hi=7&gate_lo=-3")[k_] == v_
+                       for k_, v_ in (("kind", "cats"), ("sort", "random"), ("n", 48),
+                                      ("det_lo", None), ("det_hi", 1.0), ("gate_lo", 0.0)))
+               and _sm("&n=1000")["n"] == 192)
+            _all = _sm("&kind=all")
+            ck("sample: the reply names no path, no drive and no cell",
+               not any(k_ in json.dumps(_all) for k_ in (str(_s2), str(_fr_root), "capybara", "Cell_A")))
+            _r0 = next(i_["row"] for i_ in _all["items"] if i_["image_id"] == "111" and i_["det_idx"] == 0)
+            _r3 = next(i_["row"] for i_ in _all["items"] if i_["image_id"] == "113")
+            _cu = "/api/sweep/sample/crop?store=v2&v=%s&row=" % _all["v"]
+            _cr = cl.get(_cu + str(_r0))
+            ck("sample: a box's crop and its frame are served by store and row",
+               _cr.status_code == 200 and _cr.mimetype == "image/jpeg"
+               and cl.get(_cu + str(_r0) + "&view=context").status_code == 200, _cr.status_code)
+            ck("sample: a row is only good for the index it came from, and only inside it",
+               cl.get("/api/sweep/sample/crop?store=v2&v=1&row=%d" % _r0).status_code == 410
+               and all(cl.get(_cu + r_).status_code == 404 for r_ in ("5", "-1", "x", ""))
+               and cl.get(_cu.replace("store=v2", "store=nope") + "0").status_code == 404
+               and cl.get(_cu.replace("store=v2", "store=../../etc") + "0").status_code == 404
+               and cl.get(_cu.replace("store=v2", "store=main") + "0").status_code == 404)
+            ck("sample: a box whose photo is not on disk is a 404, not an error",
+               cl.get(_cu + str(_r3)).status_code == 404)
+            _sh = cl.get("/sweep/sample").get_data(as_text=True)
+            ck("sample: the page offers the store and every control the script needs",
+               'data-store="v2"' in _sh and "Gen 2" in _sh and 'href="/sweep/sample"' in _sh
+               and all('id="%s"' % i_ in _sh for i_ in
+                       ("q-kind", "q-country", "q-sort", "q-n", "q-dlo", "q-dhi", "q-glo", "q-ghi",
+                        "q-draw", "q-reset", "q-grid", "q-full", "q-prev", "q-next")))
+            time.sleep(0.05)
+            (_s2 / "status.json").write_text(json.dumps({"state": "stopped", "ts": time.time()}))
+            ck("sample: a store written to after its index was built says the index is behind",
+               not _all["info"]["stale"] and _sm()["info"]["stale"])
+            # ---- the Models tab: what each sweep ran with, its file, a demo ----
+            import io as _io
+            import tarfile as _tar
+            import threading as _th
+            import catreview.shelf as _shm
+            from PIL import Image as _PI
+            _mr = Path(cfg.root)
+            _wdir = _mr / "models" / "runs" / "fakedet_v2" / "weights"
+            _gdir = _mr / "models" / "runs" / "fakegate_cv" / "arm" / "final" / "dino"
+            _wdir.mkdir(parents=True)
+            _gdir.mkdir(parents=True)
+            (_wdir / "best.pt").write_bytes(b"DETECTOR" * 300)
+            (_gdir / "trainable.pt").write_bytes(b"GATE" * 700)
+            (_gdir / "config.json").write_text(json.dumps(
+                {"res": 448, "model_id": "someone/backbone", "state_sha256": "ab" * 32}))
+            (_gdir / "oof.jsonl").write_text("{}\n")          # never part of the download
+            for _stub in ("tools/catdemo/catdemo.py", "tools/catgate/catgate_vit.py"):
+                (_mr / _stub).parent.mkdir(parents=True, exist_ok=True)
+                (_mr / _stub).write_text("# stand-in\n")
+            (_mr / "data" / "gate").mkdir(parents=True, exist_ok=True)
+            (_mr / "data" / "gate" / "catgate_cv_local.json").write_text(
+                json.dumps({"dino_python": sys.executable}))
+            (_s2 / "catsweep_local.json").write_text(json.dumps({"sweep_python": sys.executable}))
+
+            def _prov(weights="models/runs/fakedet_v2/weights/best.pt",
+                      model_dir="models/runs/fakegate_cv/arm/final/dino"):
+                (_s2 / "catsweep.json").write_text(json.dumps({
+                    "created": "2026-12-16 10:00:00",
+                    "detector": {"name": "fakedet_v2 best.pt", "count_conf": 0.1, "weights": weights,
+                                 "weights_sha256": "cd" * 32, "classes_kept": ["cat"],
+                                 "inference": {"conf": 0.05, "iou": 0.9, "max_det": 256}},
+                    "gate": {"name": "fakegate arm final", "model_dir": model_dir,
+                             "threshold": 0.538}}))
+            _prov()
+            _mg = cl.get("/api/models").get_json()["gens"]
+            _mh = cl.get("/models").get_data(as_text=True)
+            ck("models: one generation per sweep store, newest first, each with its two models",
+               [g_["key"] for g_ in _mg] == ["v2", "main"]
+               and _mg[0]["detector"]["available"] and _mg[0]["gate"]["available"]
+               and _mg[0]["detector"]["file"] == "best.pt" and _mg[0]["detector"]["bytes"] == 2400
+               and _mg[0]["gate"]["settings"] == {"res": 448, "threshold": 0.538, "floor": 0.1,
+                                                 "backbone": "someone/backbone"}
+               and not _mg[1]["detector"]["available"], _mg)
+            ck("models: the page opens on the latest generation and ?gen= opens another",
+               'href="/models"' in _mh and 'id="m-gens"' in _mh
+               and '<section class="modelgen" data-gen="v2" data-created="2026-12-16"\n         >' in _mh
+               and 'aria-selected="true"\n      data-gen="v2"' in _mh
+               and 'aria-selected="true"\n      data-gen="main"'
+               in cl.get("/models?gen=main").get_data(as_text=True)
+               and 'aria-selected="true"\n      data-gen="v2"'
+               in cl.get("/models?gen=../../etc").get_data(as_text=True))
+            ck("models: a model whose file is not here says so and offers no download or demo",
+               "not on this machine" in _mh
+               and _mh.count('href="/api/models/download?') == 2 and _mh.count('class="mdrop"') == 2)
+            ck("models: nothing the browser is sent names a path or an interpreter",
+               not any(k_ in json.dumps(_mg) + _mh for k_ in (str(_mr), sys.executable)))
+            _dl = cl.get("/api/models/download?gen=v2&slot=detector")
+            ck("models: the detector's weights download as the file they are",
+               _dl.status_code == 200 and _dl.data == b"DETECTOR" * 300
+               and "attachment" in _dl.headers["Content-Disposition"]
+               and "fakedet_v2_best.pt" in _dl.headers["Content-Disposition"]
+               and "no-store" in _dl.headers["Cache-Control"], dict(_dl.headers))
+            _dl = cl.get("/api/models/download?gen=v2&slot=gate")
+            _tf = _tar.open(fileobj=_io.BytesIO(_dl.data))
+            _names = sorted(m_.name for m_ in _tf.getmembers())
+            ck("models: the gate downloads as a tar of its trained part, of the length promised",
+               _dl.status_code == 200 and int(_dl.headers["Content-Length"]) == len(_dl.data)
+               and _names == ["fakegate_cv_arm/README.txt", "fakegate_cv_arm/config.json",
+                              "fakegate_cv_arm/trainable.pt"]
+               and _tf.extractfile("fakegate_cv_arm/trainable.pt").read() == b"GATE" * 700
+               and b"someone/backbone" in _tf.extractfile("fakegate_cv_arm/README.txt").read()
+               and 'filename="fakegate_cv_arm.tar"' in _dl.headers["Content-Disposition"], _names)
+            ck("models: a download is asked for by generation and model, never by path",
+               all(cl.get("/api/models/download?" + q_).status_code == 404 for q_ in
+                   ("gen=v2&slot=../detector", "gen=nope&slot=detector", "gen=main&slot=detector",
+                    "gen=v2", "slot=gate", "gen=v2&slot=detector/../../../data/labels.db")))
+            (_mr / "outside.pt").write_bytes(b"SECRET")
+            os.symlink(_mr / "outside.pt", _wdir / "link.pt")
+            _leaks = []
+            for _w in ("outside.pt", "models/../outside.pt", str(_mr / "outside.pt"),
+                       "models/runs/fakedet_v2/weights/link.pt", "models/runs/fakedet_v2/weights"):
+                _prov(weights=_w)
+                _r = cl.get("/api/models/download?gen=v2&slot=detector")
+                if _r.status_code != 404 or cl.get("/api/models").get_json()["gens"][0]["detector"]["available"]:
+                    _leaks.append(_w)
+            _prov(model_dir="data")
+            _r = cl.get("/api/models/download?gen=v2&slot=gate")
+            ck("models: a store that names a file outside models/ gets nothing served, link or not",
+               not _leaks and _r.status_code == 404, _leaks)
+            _prov()
+
+            # demos, with a stand-in for the process that would load a model
+            _jpg = _io.BytesIO()
+            _PI.new("RGB", (100, 50), (90, 120, 90)).save(_jpg, "JPEG")
+            _jpg = _jpg.getvalue()
+            _calls, _tmps, _hold, _fail = [], [], _th.Event(), {}
+            _hold.set()
+
+            def _fake_work(self, python, spec, tmp):
+                _calls.append((spec["stage"], spec["device"], python, spec.get("boxes")))
+                _tmps.append(tmp)
+                _hold.wait(10)
+                if _fail.get(spec["device"]):
+                    return dict(_fail[spec["device"]])
+                if spec["stage"] == "detect":
+                    _PI.open(os.path.join(tmp, "upload")).save(os.path.join(tmp, "preview.jpg"))
+                    return {"ok": True, "width": 100, "height": 50, "device": spec["device"],
+                            "preview": "preview.jpg", "preview_size": [100, 50],
+                            "timing": {"total": 0.1},
+                            "detections": [{"box": [10, 10, 30, 30], "conf": 0.9, "cls": "cat"},
+                                           {"box": [50, 10, 60, 20], "conf": 0.07, "cls": "cat"}]}
+                for i_ in range(len(spec["boxes"])):
+                    _PI.new("RGB", (8, 8)).save(os.path.join(tmp, "crop_%d.jpg" % i_))
+                return {"ok": True, "width": 100, "height": 50, "device": spec["device"],
+                        "timing": {"total": 0.1}, "res": 448,
+                        "gate": [{"p": 0.91, "crop": "crop_%d.jpg" % i_}
+                                 for i_ in range(len(spec["boxes"]))]}
+            _real_work, _real_pick = _shm.Demos._work, _shm.pick_device
+            _shm.Demos._work = _fake_work
+            _shm.pick_device = lambda stage: "cpu"
+
+            def _post(gen="v2", slot="detector", data=_jpg, name="a.jpg"):
+                body = {"gen": gen, "slot": slot}
+                if data is not None:
+                    body["image"] = (_io.BytesIO(data), name)
+                return cl.post("/api/models/demo", data=body, content_type="multipart/form-data")
+
+            def _wait(rid):
+                for _ in range(200):
+                    v_ = cl.get("/api/models/demo?id=" + rid).get_json()
+                    if v_["state"] != "running":
+                        return v_
+                    time.sleep(0.02)
+                return v_
+            try:
+                _r = _post()
+                _v = _wait(_r.get_json()["id"])
+                _im = cl.get("/api/models/demo/img?id=%s&name=preview" % _v["id"])
+                ck("models: a dropped picture goes through the detector and comes back with its boxes",
+                   _r.status_code == 200 and _v["state"] == "done" and _v["device"] == "cpu"
+                   and [d_["conf"] for d_ in _v["result"]["detections"]] == [0.9, 0.07]
+                   and _v["result"]["width"] == 100 and "gate" not in _v["result"]
+                   and _im.status_code == 200 and _im.mimetype == "image/jpeg"
+                   and _calls == [("detect", "cpu", sys.executable, None)], (_v, _calls))
+                ck("models: the picture is gone when the demo has answered, and no path is in the reply",
+                   not os.path.exists(_tmps[-1]) and _tmps[-1] not in json.dumps(_v)
+                   and str(_mr) not in json.dumps(_v))
+                del _calls[:]
+                _v = _wait(_post(slot="gate").get_json()["id"])
+                ck("models: the gate's demo scores the detector's boxes at the sweep's floor",
+                   _v["state"] == "done" and [c_[0] for c_ in _calls] == ["detect", "gate"]
+                   and _calls[1][3] == [[10, 10, 30, 30]] and _v["result"]["below_floor"] == 1
+                   and not _v["result"]["whole"] and len(_v["result"]["gate"]) == 1
+                   and _v["result"]["gate"][0]["cat"] and _v["result"]["gate"][0]["p"] == 0.91
+                   and cl.get("/api/models/demo/img?id=%s&name=crop0" % _v["id"]).status_code == 200
+                   and cl.get("/api/models/demo/img?id=%s&name=crop1" % _v["id"]).status_code == 404
+                   and cl.get("/api/models/demo/img?id=%s&name=../upload" % _v["id"]).status_code == 404,
+                   (_v, _calls))
+                del _calls[:]
+                ck("models: what is not a picture never starts a model",
+                   _post(data=b"not a picture at all", name="a.jpg").status_code == 400
+                   and _post(data=None).status_code == 400
+                   and _post(gen="nope").status_code == 404 and _post(slot="../x").status_code == 400
+                   and _post(gen="main").status_code == 503 and not _calls, _calls)
+                _cap = _shm.UPLOAD_MAX
+                _shm.UPLOAD_MAX = len(_jpg) - 1
+                _big = _post().status_code
+                _shm.UPLOAD_MAX = _cap
+                ck("models: a picture over the size limit is refused", _big == 413 and not _calls, _big)
+                _hold.clear()
+                _first = _post().get_json()["id"]
+                _second = _post()
+                _hold.set()
+                _v = _wait(_first)
+                ck("models: one demo at a time; the second is told so and the first still finishes",
+                   _second.status_code == 409 and "another demo" in _second.get_json()["error"]
+                   and _v["state"] == "done" and _post().status_code == 200)
+                time.sleep(0.3)
+                del _calls[:]
+                _shm.pick_device = lambda stage: "cuda"
+                _fail["cuda"] = {"ok": False, "error": "OutOfMemoryError: no room"}
+                _v = _wait(_post().get_json()["id"])
+                ck("models: a run the graphics card cannot take is run again on the processor",
+                   _v["state"] == "done" and _v["device"] == "cpu" and _v["fell_back"]
+                   and [c_[1] for c_ in _calls] == ["cuda", "cpu"], (_v, _calls))
+                del _calls[:]
+                _fail["cuda"] = {"ok": False, "error": "that file could not be read as a picture",
+                                 "input": True}
+                _v = _wait(_post().get_json()["id"])
+                ck("models: a picture the model cannot read is a failure said once, not retried",
+                   _v["state"] == "failed" and "could not be read" in _v["error"]
+                   and len(_calls) == 1 and not os.path.exists(_tmps[-1]), (_v, _calls))
+                _fail.clear()
+                _old = _v["id"]
+                for _ in range(_shm.KEEP_RUNS + 1):
+                    _wait(_post().get_json()["id"])
+                ck("models: only the last few runs are remembered",
+                   cl.get("/api/models/demo?id=" + _old).status_code == 404
+                   and cl.get("/api/models/demo?id=nope").status_code == 404)
+                os.remove(_s2 / "catsweep_local.json")
+                ck("models: with no interpreter set for it, a model's demo is not offered",
+                   not cl.get("/api/models").get_json()["gens"][0]["detector"]["demo"]
+                   and _post().status_code == 503
+                   and 'class="mdrop"' not in cl.get("/models").get_data(as_text=True))
+            finally:
+                _shm.Demos._work, _shm.pick_device = _real_work, _real_pick
+                _hold.set()
+            shutil.rmtree(_s2)
+            ck("map: with the store gone the page offers no layer",
+               "sweep:" not in cl.get("/map").get_data(as_text=True))
+            ck("sample: with the store gone nothing is offered",
+               cl.get("/api/sweep/sample").get_json()["sources"] == [])
+        finally:
+            _swm._all_pids = _real_pids
+        _me = os.path.realpath(str(_sw))
+        ck("sweep: only processes that write this store count as its sweep",
+           all(_swm._store_of(p_, ["python", "tools/catsweep/catsweep.py", "run"]) != _me
+               for p_ in _swm._pids("/nonexistent/store")) and _swm._pids("/nonexistent/store") == [])
+        ck("sweep: no drive root or store path reaches the browser",
+           str(_fr_root) not in json.dumps(_o) and str(_sw) not in json.dumps(_o))
+        _rc = cl.get("/api/sweep/recent").get_json()
+        ck("sweep: the live strip offers only boxes at the threshold, by key",
+           len(_rc["items"]) == 2 and all(it_["conf"] >= 0.5 for it_ in _rc["items"])
+           and str(_fr_root) not in json.dumps(_rc), _rc)
+        _k = _rc["items"][0]["key"] if _rc["items"] else "x"
+        ck("sweep: an issued key serves its crop and its context view",
+           cl.get("/api/sweep/crop?key=" + _k).status_code == 200
+           and cl.get("/api/sweep/crop?view=context&key=" + _k).status_code == 200)
+        ck("sweep: a key the server did not issue is a 404",
+           cl.get("/api/sweep/crop?key=main~Cell_A~capybara~999~0").status_code == 404
+           and cl.get("/api/sweep/crop?key=../../etc/passwd").status_code == 404)
+        _old = json.loads((_sw / "status.json").read_text())
+        _old.update(state="stopped", ts=time.time() - 3600)
+        (_sw / "status.json").write_text(json.dumps(_old))
+        _o = cl.get("/api/sweep/overview").get_json()
+        ck("sweep: a stopped sweep keeps its totals and drops its rates",
+           _o["state"] == "stopped" and _o["status"]["imgs_done"] == 3
+           and "eta_s" not in _o["status"] and "gpu" not in _o["status"]
+           and "rate" not in _o["status"]["drives"]["capybara"], _o["status"])
+        # complete is the store's word, not status.json's: imgs_done ==
+        # imgs_total after a --drives run counts unswept drives as done
+        _old.update(imgs_done=8)
+        (_sw / "status.json").write_text(json.dumps(_old))
+        _swm._cache["listing"] = None
+        ck("sweep: status.json saying every frame is done is not 'complete' while the store is short",
+           cl.get("/api/sweep/overview").get_json()["state"] == "stopped")
+        _pd2 = _sw / "shards" / "gen=0001" / "region=Africa" / "cell=Cell_B" / "drive=lynx"
+        _pd2.mkdir(parents=True, exist_ok=True)
+        _pq.write_table(_pa.table({"image_id": _pa.array([111, 202, 203, 204, 205], _pa.uint64()),
+                                   "status": _pa.array([0] * 5, _pa.uint8()),
+                                   "max_conf": _pa.array([0.95, None, None, None, None], _pa.float32())}),
+                        _pd2 / "s00000.p000000_000005.img.parquet")
+        _swm._cache["listing"] = None
+        _o = cl.get("/api/sweep/overview").get_json()
+        ck("sweep: one row per worklist position in the store is complete, and a twin image "
+           "in two cells is one hit frame",
+           _o["state"] == "complete" and _o["counts"]["frames_read"] == 8
+           and _o["counts"]["frames_hit"] == 1 and _o["counts"]["frame_rows_hit"] == 2, _o["counts"])
+        _g = _sw / "gate"
+        _g.mkdir(parents=True, exist_ok=True)
+        (_g / "plan.json").write_text(json.dumps({"rows": 5, "images": 4, "shard_rows": 20000,
+                                                  "created": "2026-11-20", "partial": False,
+                                                  "threshold": 0.5}))
+        _pq.write_table(_pa.table({
+            "image_id": _pa.array([111, 111, 202, 203], _pa.uint64()),
+            "det_idx": _pa.array([0, 1, 0, 0], _pa.uint8()),
+            "label": _pa.array(["cat", "cat", "not_cat", "error"]),
+            "p_cat": _pa.array([0.9, 0.8, 0.1, None], _pa.float32())}), _g / "gate-00001.parquet")
+        # a second shard repeating a box (two runs at once, before the lock):
+        # counted once
+        _pq.write_table(_pa.table({
+            "image_id": _pa.array([111], _pa.uint64()), "det_idx": _pa.array([0], _pa.uint8()),
+            "label": _pa.array(["cat"]), "p_cat": _pa.array([0.9], _pa.float32())}),
+            _g / "gate-00002.parquet")
+        (_g / "progress.json").write_text(json.dumps({"state": "running", "updated": time.time(),
+                                                      "box_s": 12.5, "img_s": 10.0, "pid": 4242}))
+        _real_pr = _swm._pid_runs
+        try:
+            _swm._pid_runs = lambda pid, script: pid == 4242
+            _gg = cl.get("/api/sweep/overview").get_json()["gate"]
+            ck("sweep: the gate stage counts distinct judged boxes, cat boxes, cat frames and errors "
+               "from its shards",
+               _gg["planned"] and _gg["judged"] == 4 and _gg["cats"] == 2 and _gg["cat_frames"] == 1
+               and _gg["errors"] == 1 and _gg["pct"] == 80.0 and _gg["state"] == "running"
+               and _gg["running"] and _gg["box_s"] == 12.5, _gg)
+        finally:
+            _swm._pid_runs = _real_pr
+        _gg = cl.get("/api/sweep/overview").get_json()["gate"]
+        ck("sweep: a gate run whose progress says running but whose process is gone died",
+           _gg["state"] == "died" and not _gg["running"] and _gg["box_s"] is None, _gg)
+        (_g / "progress.json").write_text(json.dumps({"state": "stopped", "updated": time.time()}))
+        _gg = cl.get("/api/sweep/overview").get_json()["gate"]
+        ck("sweep: a gate run that stopped is not running, and has no rate",
+           _gg["state"] == "stopped" and not _gg["running"] and _gg["box_s"] is None, _gg)
+    except ImportError as exc:
+        ck("sweep store checks (pyarrow + PIL)", False, str(exc))
+
     # ---- serving order + no pre-filled human label ----
     j = cl.get("/api/next?task_type=crop_label&n=5&annotator=selftest").get_json()
     ts = j["tasks"]
@@ -270,8 +811,8 @@ def run(root=None, keep=False, bind_port=None):
        and "idempotent && attempt < CR.RETRIES.length" in common_js)
     ck("every data page loads through the watchdog",
        all("CR.watchdog(" in (_js / f_).read_text(encoding="utf-8")
-           for f_ in ("index.js", "annotations.js", "crop_review.js")),
-       [f_ for f_ in ("index.js", "annotations.js", "crop_review.js")
+           for f_ in ("index.js", "annotations.js", "crop_review.js", "sweep.js")),
+       [f_ for f_ in ("index.js", "annotations.js", "crop_review.js", "sweep.js")
         if "CR.watchdog(" not in (_js / f_).read_text(encoding="utf-8")])
     ck("a failed load leaves a banner up instead of a fading toast",
        "cr-banner" in common_js and "visibilitychange" in common_js
@@ -489,6 +1030,335 @@ def run(root=None, keep=False, bind_port=None):
     except Exception as _e:
         ck("a database from an older schema still opens, and upgrades", False, str(_e)[:120])
 
+    # A store takes a PATH. It used to take anything at all and str() it, so
+    # Accounts(cfg) -- rather than Accounts(cfg.accounts_db) -- quietly created
+    # a database named "<catreview.config.Config object at 0x...>" in the
+    # working directory and left the real one alone: no error raised, no
+    # accounts found. Seven of those files were still in dashboard/ when these
+    # checks were added. A str and a Path must both keep working.
+    from catreview.accounts import Accounts as _Accounts
+    _bad = Config(root=root)
+    # what the working directory held before a single store was mis-constructed,
+    # so the check below is about what THESE calls created and not about
+    # whatever else happens to be lying in it
+    _cwd_before = {q.name for q in Path.cwd().iterdir()}
+    ck("a store refuses an object that is not a path",
+       _raises(lambda: LabelStore(_bad), TypeError)
+       and _raises(lambda: _Accounts(_bad), TypeError))
+    ck("a store refuses an empty path rather than creating one",
+       _raises(lambda: LabelStore(""), TypeError)
+       and _raises(lambda: LabelStore("   "), TypeError)
+       and _raises(lambda: _Accounts(""), TypeError))
+    ck("a store refuses a bytes path",
+       _raises(lambda: LabelStore(b"/tmp/x.sqlite"), TypeError))
+    ck("and the journal path is held to the same rule",
+       _raises(lambda: LabelStore(str(_old), _bad), TypeError))
+    ck("while a str and a Path both still open the same database",
+       LabelStore(str(_old)).schema_version() == SCHEMA_VERSION
+       and LabelStore(Path(_old)).schema_version() == SCHEMA_VERSION)
+    ck("and refusing one created nothing on disk",
+       not ({q.name for q in Path.cwd().iterdir()} - _cwd_before))
+
+    # ---- dataset building ----
+    from catreview import datasets as _ds, jobs as _jb
+
+    _prev = _ds.preview(store, cfg, val_frac=0.2)
+    ck("the dataset page can say what an export would contain without running one",
+       _prev["n_labels"] >= 1 and _prev["n_sequences"] >= 1
+       and sum(_prev["by_label"].values()) == _prev["n_labels"],
+       "%d labels / %d sequences" % (_prev["n_labels"], _prev["n_sequences"]))
+    ck("and it counts the detection backlog, which the export cannot report after",
+       "detection_backlog" in _prev and "detection_labels" in _prev)
+    # frame_path_roots() returns one row per grid cell -- several hundred on
+    # the real corpus, 92 KB of JSON. Reachability is about drives, not cells.
+    ck("frame reachability is rolled up to the mount, not left per directory",
+       len(_prev["frame_roots"]) <= max(1, len(store.frame_path_roots())),
+       "%d mounts from %d directories" % (len(_prev["frame_roots"]),
+                                          len(store.frame_path_roots())))
+    ck("every export in the list comes from a report, so one can outlive its products",
+       isinstance(_ds.list_exports(cfg), list))
+
+    # jobs
+    # NOT _js: that name is already the static/ directory, several hundred
+    # lines up, and shadowing it broke every check below this point.
+    _jstore = _jb.JobStore(cfg.jobs_dir)
+    ck("a job id is not a path",
+       _raises(lambda: _jstore.dir_for("../../etc"), _jb.JobError)
+       and _raises(lambda: _jstore.dir_for("export.lane"), _jb.JobError)
+       and _raises(lambda: _jstore.dir_for(""), _jb.JobError))
+    ck("a lane is one of the published ones",
+       _raises(lambda: _jstore.submit("gpu", ["/bin/true"], who="x"), _jb.JobError))
+    ck("a terminal redraw collapses to what the screen would show",
+       _jb.strip_ansi("\x1b[32mA\x1b[0m\nold\rnew") == "A\nnew")
+    ck("forget refuses a job that does not exist",
+       _raises(lambda: _jstore.forget("export-20260101T000000Z-aaaaaa"), _jb.JobError))
+
+    # The scripts a job runs are found beside the PACKAGE, not under --root.
+    # --root names the data root and the two are only the same by convention:
+    # this selftest runs against a temp root with no source tree under it, and
+    # building the argv from cfg.root made every job die with "can't open
+    # file" before this check existed.
+    _dash = Path(__file__).resolve().parent.parent
+    ck("the scripts a job runs sit beside the package",
+       (_dash / "run_dashboard.py").is_file())
+    _b = cl.post("/api/datasets/build", json={"val_frac": 0.25}).get_json()
+    _argv1 = ((_b.get("job") or {}).get("argv") or [None, ""])[1]
+    ck("and a build from a foreign root names one that is really there",
+       bool(_b.get("ok")) and os.path.isfile(_argv1), json.dumps(_b)[:140])
+    ck("not one under --root, which is the DATA root and need not hold source",
+       bool(_argv1) and not str(_argv1).startswith(str(Path(root).resolve())),
+       "%s vs root %s" % (_argv1, root))
+    if _b.get("ok"):
+        _bid = _b["job"]["id"]
+        ck("a second build is refused while one holds the lane, not queued",
+           cl.post("/api/datasets/build", json={}).status_code == 409)
+        for _ in range(100):
+            if not _jstore.alive(_jstore.get(_bid) or {}):
+                break
+            time.sleep(0.2)
+        _done = _jstore.get(_bid)
+        ck("the export job runs and settles from its own exit status",
+           _done["state"] in ("done", "failed", "cancelled", "interrupted"),
+           "%s/%s" % (_done["state"], _done["exit_code"]))
+        ck("and the lane is free again afterwards",
+           _jstore.lane_holder("export") is None)
+        ck("the page can read a job's log back, bounded",
+           isinstance(cl.get("/api/jobs/log?job=" + _bid).get_json().get("log"), str))
+
+    # ---- a detection set from the reviewed crops ----
+    from catreview import detect_build as _D
+    def _r(label, box, corrected=False, det=0):
+        return {"cand_id": "c%d" % det, "det_idx": det, "seq": "s", "frame_path": "f",
+                "width": 4000, "height": 3000, "is_pano": False,
+                "label": label, "box": box, "corrected": corrected}
+    ck("a frame holding an unsure is left out, not written with it as background",
+       _D.merge_frame([_r("cat", (10, 10, 60, 60)), _r("unsure", (500, 500, 560, 560), det=1)])[1] == "unsure")
+    # one frame in the real data had the same rectangle reviewed once as cat
+    # and five times as dog: there is no honest box to write for it
+    ck("overlapping boxes the reviewers disagree on leave the frame out",
+       _D.merge_frame([_r("cat", (10, 10, 110, 110)), _r("dog", (12, 12, 112, 112), det=1)])[1]
+       == "reviewers_disagree")
+    _m, _w = _D.merge_frame([_r("cat", (10, 10, 110, 110)), _r("cat", (12, 12, 112, 112), det=1)])
+    ck("duplicate proposals the reviewers agree on become one box", _w is None and len(_m) == 1)
+    # a tight and a loose box on one animal: IoU 0.33, but one is inside the other
+    _m2, _ = _D.merge_frame([_r("dog", (0, 100, 90, 290)), _r("dog", (0, 50, 100, 420), det=1)])
+    ck("a box wholly inside another of the same animal is merged, not labelled twice",
+       len(_m2) == 1, len(_m2))
+    _m3, _ = _D.merge_frame([_r("cat", (10, 10, 110, 110)),
+                             _r("cat", (40, 40, 90, 90), corrected=True, det=1)])
+    ck("the rectangle a reviewer corrected is the one written",
+       len(_m3) == 1 and tuple(_m3[0][1:5]) == (40, 40, 90, 90), _m3)
+    _t = _D.tiles_for(4000, 3000, [("not_animal", 100, 100, 160, 160, False)])
+    ck("a not_animal box writes an empty tile: what was NOT an animal",
+       len(_t) == 1 and _t[0]["labels"] == [])
+    # two animals near each other: whichever anchors the tile, both are in it
+    _t2 = _D.tiles_for(12000, 6000, [("cat", 5000, 3000, 5080, 3080, False),
+                                     ("dog", 5300, 3050, 5400, 3150, False)])
+    ck("every animal inside a tile is labelled in it, so none is trained as background",
+       len(_t2) == 1 and sorted(l[0] for l in _t2[0]["labels"]) == [0, 1], _t2)
+    ck("tiles are native-resolution crops of a panorama, not the frame resized",
+       _t2[0]["w"] == _D.TILE and all(0 <= v <= 1 for l in _t2[0]["labels"] for v in l[1:]))
+    _big = _D.tiles_for(6000, 4000, [("dog", 1000, 1000, 2600, 2200, False)])
+    ck("a box larger than a tile gets a tile that holds all of it",
+       _big[0]["w"] >= 1600 and _big[0]["labels"][0][3] < 1.0, _big[0]["w"])
+    # the bug that nearly misled the design: image_id is uint64 in the
+    # detector's record and TEXT in the database, and a mixed join matches
+    # nothing -- reporting "no unreviewed detections" on frames that had them
+    import pyarrow as _pa, pyarrow.parquet as _pq
+    _gp = Path(root) / "det_gate_probe.parquet"
+    _pq.write_table(_pa.table({"image_id": _pa.array([7, 7, 8], _pa.uint64()),
+                               "det_idx": _pa.array([0, 1, 0], _pa.int64())}), str(_gp))
+    _fr = {7: [_r("cat", (0, 0, 10, 10), det=0)], 8: [_r("cat", (0, 0, 10, 10), det=0)]}
+    ck("an unreviewed detection is found despite uint64 against text image ids",
+       dict(_D.unreviewed_frames(_fr, _gp)) == {7: 1}, dict(_D.unreviewed_frames(_fr, _gp)))
+
+    # the writer: tiles are cut from the image actually opened
+    from PIL import Image as _Im
+    _wo = Path(root) / "detw"
+    for _s in ("train", "val"):
+        (_wo / "images" / _s).mkdir(parents=True, exist_ok=True)
+        (_wo / "labels" / _s).mkdir(parents=True, exist_ok=True)
+    _cat = [("cat", 2000.0, 1500.0, 2100.0, 1600.0, False)]
+    def _wf(iid, w, h):
+        p_ = Path(root) / ("fr%d.jpg" % iid)
+        _Im.new("RGB", (w, h), (90, 90, 90)).save(str(p_))
+        return _D._write_frame({"iid": iid, "frame_path": str(p_), "W": 4080, "H": 3060,
+                                "split": "train", "boxes": _cat, "out": str(_wo)})
+    # 64 real frames decode 2-12 px shorter than the database recorded; the
+    # first build threw all of them away and called them unreadable
+    _tr_ = _wf(11, 4080, 3056)
+    ck("a frame a few pixels off its recorded size is the same picture, and is written",
+       "tiles" in _tr_ and _tr_["tiles"][0]["n_cat"] == 1, _tr_.get("reason"))
+    ck("a frame whose aspect differs is a different picture, and is refused by name",
+       _wf(12, 3000, 3000).get("reason") == "frame_differs")
+    ck("a missing frame is reported as missing, not as unreadable",
+       _D._write_frame({"iid": 13, "frame_path": str(Path(root) / "nope.jpg"), "W": 10,
+                        "H": 10, "split": "train", "boxes": _cat,
+                        "out": str(_wo)}).get("reason") == "frame_missing")
+    ck("the writer counts each class it wrote, so the report is of what is on disk",
+       all(("n_" + c_) in _tr_["tiles"][0] for c_ in ("cat", "dog", "other_animal")))
+
+    # ---- the training sets of the two models ----
+    # Read off the record each build leaves, in the four shapes a set has had.
+    # Nothing here is a list kept by the dashboard, and nothing builds one.
+    import shutil as _sh
+    _gd = Path(cfg.data_dir) / "gate"
+    _dd = Path(cfg.detect_dir)
+    _probe = []
+    def _put(path, doc):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return path
+    for _top in (_dd / "catdet_tiles_t7", _dd / "catdet_tiles_t7_animals", _dd / "catdet_v7",
+                 _dd / ".catdet_tiles_t8.building", _gd / "catbin_v7",
+                 Path(cfg.runs_dir) / "run_t7", Path(cfg.sweep_dir).parent /
+                 (Path(cfg.sweep_dir).name + "_t7")):
+        _probe.append(_top)
+    _put(_dd / "catdet_tiles_t7" / "tiles_manifest.json", {
+        "name": "catdet_tiles_t7", "tests": "catdet_tests_t7", "names": ["cat", "dog"],
+        "created": "2031-02-03T04:05:06+00:00", "params": {"TILE": 1280, "FULL_LONG": 1920},
+        "frames_in": 12345, "frames_with_a_view": 2345,
+        "lists": {"train": {"views": 19611, "cat": 5, "dog_only": 6, "background": 7},
+                  "val": {"views": 44, "cat": 1, "dog_only": 2, "background": 3}}})
+    (_dd / "catdet_tiles_t7" / "images").mkdir(exist_ok=True)
+    _tests_t7 = _put(_dd / "catdet_tests_t7.json", {
+        "name": "catdet_tests_t7", "items": [{}] * 31,
+        "counts": {"boxes_cat": 9, "boxes_dog": 8, "boxes_other_animal": 2, "boxes_not_animal": 4}})
+    _put(_dd / "catdet_tiles_t7_animals" / "catdet_tiles_t7" / "animals_manifest.json", {
+        "addon": {"views": 2569, "train_animals_list": 22180},
+        "tests": {"name": "catdet_tests_oa_t7", "frames": 342, "boxes_other_animal": 348}})
+    _put(_dd / ".catdet_tiles_t8.building" / "tiles_manifest.json",
+         {"name": "catdet_tiles_t8", "created": "2032-01-01"})
+    _put(_dd / "catdet_v7" / "build_report.json", {
+        "build_id": "catdet_v7_x", "created_at": "2030-01-02T00:00:00+00:00", "imgsz": 1280,
+        "label_rule": "human labels only: probe",
+        "splits": {"train": {"frames": 5, "cats": 3}, "test": {"frames": 2, "cats": 1}}})
+    _pack_t7 = _put(_gd / "catgate7_probe.pack.json", {
+        "built": "2031-03-01",
+        "pack": {"name": "catgate7_probe", "rows": 30, "size_gib": 1.6,
+                 "train": {"cat": 8, "not_cat": 16}, "val": {"cat": 2, "not_cat": 4},
+                 "kinds": {"cat": 10, "dog": 14, "other_animal": 3, "object": 3}},
+        "tests": {"name": "catgate_tests_t7", "sets": {
+            "v1_hits": {"label": "x", "dev": {"cat": 3, "dog": 4}, "sealed": {"cat": 5}},
+            "old_test": {"label": "y", "continuity": {"cat": 6}}}},
+        "trained": {"what": "a probe gate", "in_use": False, "note": "Not in use."}})
+    # a file of the machine's own paths sits in the same folder and is no pack
+    _local_t7 = _put(_gd / "catgate_probe_local.json", {"dino_python": "/nowhere/python"})
+    _put(_gd / "catbin_v7" / "build_report.json", {
+        "build_id": "catbin_v7_x", "created_at": "2030-01-03T00:00:00+00:00",
+        "label_rule": "human labels only: probe",
+        "splits_summary": {"train": {"crops": 9, "cat": 4, "not_cat": 5}}})
+    (_gd / "catbin_v7" / "train").mkdir(exist_ok=True)
+    # which run was trained on a set, and which sweep that run served
+    _put(Path(cfg.runs_dir) / "run_t7" / "SOURCE.json",
+         {"trained_on": "catdet_tiles_t7 with an add-on (a sentence follows the name)"})
+    _report_t7 = _put(Path(cfg.runs_dir) / "run_w7.catdet_build_report.json",
+                      {"build_id": "catdet_v7_x"})
+    _put(Path(cfg.sweep_dir).parent / (Path(cfg.sweep_dir).name + "_t7") / "catsweep.json", {
+        "detector": {"name": "catdet_v7_probe best.pt",
+                     "weights": "models/runs/run_t7/weights/best.pt"}})
+    _ms = _ds.model_sets(cfg)
+    _by = {s_["name"]: s_ for k_ in _ms for s_ in _ms[k_]}
+    _t7 = _by.get("catdet_tiles_t7") or {}
+    ck("sets: a tile set is found by the manifest its builder leaves",
+       _t7.get("kind") == "detector" and _t7.get("shape") == "tiles"
+       and _t7.get("built") == "2031-02-03", sorted(_by))
+    ck("sets: its counts are the manifest's own, written out for a reader",
+       ["train", "19,611 views: 5 with a cat, 6 with dogs only, 7 with neither"]
+       in (_t7.get("rows") or []), _t7.get("rows"))
+    ck("sets: the other-animals add-on and both frozen tests are shown with it",
+       any(r_[0] == "added" and "2,569" in r_[1] and "22,180" in r_[1] for r_ in _t7.get("rows") or [])
+       and [t_["name"] for t_ in _t7.get("tests") or []] == ["catdet_tests_t7", "catdet_tests_oa_t7"]
+       and (_t7["tests"][0]["text"].startswith("31 frames: 9 cats, 8 dogs") if _t7.get("tests") else False),
+       _t7.get("tests"))
+    ck("sets: the stages that built it are listed, the add-on's last",
+       [c_[0].split("/")[-1] for c_ in _t7.get("steps") or []][:2]
+       == ["build_catdet_tiles.py facts", "build_catdet_tiles.py tests"]
+       and (_t7.get("steps") or [[""]])[-1][0].endswith("build_catdet_animals.py"))
+    ck("sets: the run trained on it is named, with the sweep that run served",
+       [(u_["run"], u_["in_use"]) for u_ in _t7.get("used") or []] == [("run_t7", True)]
+       and "Gen 7" in _t7["used"][0]["text"], _t7.get("used"))
+    ck("sets: a whole-frame set and a crop set are read off their build reports",
+       _by.get("catdet_v7", {}).get("shape") == "whole"
+       and ["train", "5 frames, 3 cats"] in _by["catdet_v7"]["rows"]
+       and _by.get("catbin_v7", {}).get("shape") == "crops"
+       and ["train", "9 crops: 4 cat, 5 not a cat"] in _by["catbin_v7"]["rows"])
+    ck("sets: a run is matched by the build report filed beside it, and says when no sweep uses it",
+       [(u_["run"], u_["in_use"]) for u_ in _by["catdet_v7"]["used"]] == [("run_w7", False)])
+    _p7 = _by.get("catgate7_probe") or {}
+    ck("sets: a gate pack kept elsewhere is known by its record alone",
+       _p7.get("kind") == "gate" and _p7.get("shape") == "pack"
+       and ["train", "24 crops: 8 cat, 16 not a cat"] in (_p7.get("rows") or [])
+       and "outside this repository" in _p7.get("files", ""), _p7.get("rows"))
+    ck("sets: its frozen tests are counted across both halves",
+       len(_p7.get("tests") or []) == 1 and _p7["tests"][0]["name"] == "catgate_tests_t7"
+       and _p7["tests"][0]["text"].startswith("18 crops"), _p7.get("tests"))
+    ck("sets: and what was trained on it is the record's own sentence",
+       [u_["text"] for u_ in _p7.get("used") or []] == ["a probe gate. Not in use."])
+    ck("sets: a file of machine paths beside the packs is not taken for one",
+       not any("local" in n_ for n_ in _by), sorted(_by))
+    ck("sets: a build still in progress is never listed",
+       "catdet_tiles_t8" not in _by and not any(n_.startswith(".") for n_ in _by))
+    ck("sets: newest first, and only the first of each model is marked latest",
+       [s_["name"] for s_ in _ms["detector"]][:2] == ["catdet_tiles_t7", "catdet_v7"]
+       and [s_["latest"] for s_ in _ms["detector"]][:2] == [True, False]
+       and _ms["gate"][0]["name"] == "catgate7_probe" and _ms["gate"][0]["latest"])
+    _tests_t7.unlink()
+    ck("sets: a set whose test file is gone is still listed, without it",
+       [t_["name"] for t_ in {s_["name"]: s_ for s_ in _ds.model_sets(cfg)["detector"]}
+        ["catdet_tiles_t7"]["tests"]] == ["catdet_tests_oa_t7"])
+    _dj = cl.get("/api/datasets").get_json() or {}
+    ck("sets: the datasets page gets them, and no version to build",
+       any(d_["name"] == "catdet_tiles_t7" for d_ in (_dj.get("sets") or {}).get("detector") or [])
+       and "next_version" not in _dj and "cat_sets" not in _dj and "builders" not in _dj)
+    ck("sets: nothing on the board builds one: the old build route is gone",
+       cl.post("/api/datasets/build-version", json={"version": 2}).status_code == 404)
+    ck("the training tab is gone: its page and every route it had",
+       cl.get("/training").status_code == 404
+       and all(cl.get(p_).status_code == 404 for p_ in
+               ("/api/train/overview", "/api/train/run?name=x",
+                "/api/train/plot?name=x&file=results.png"))
+       and cl.post("/api/train/start", json={"recipe": "detector",
+                                             "dataset": "catdet_v7"}).status_code == 404)
+    _dh = (_tpl_dir2 / "datasets.html").read_text(encoding="utf-8")
+    _djs = (_js / "datasets.js").read_text(encoding="utf-8")
+    ck("and the page, its script and the nav agree on that",
+       'id="d-sets"' in _dh and "d-build-version" not in _dh and "'d-sets'" in _djs
+       and "build-version" not in _djs
+       and "/training" not in (_tpl_dir2 / "base.html").read_text(encoding="utf-8")
+       and not (_tpl_dir2 / "training.html").exists() and not (_js / "training.js").exists())
+    for _d in _probe:
+        _sh.rmtree(_d, ignore_errors=True)
+    for _f in (_pack_t7, _local_t7, _report_t7):
+        _f.unlink()
+
+    # ---- progress is reported over work that can actually be done ----
+    # The frame boxes PAGES were removed and their tasks stayed in the
+    # database. Counting them as outstanding made the overview report a
+    # backlog with nowhere to clear it: "74% done, 5,749 still to judge" beside
+    # a crop review that was finished and said "Nothing more to show here".
+    # A reviewer read that as the dashboard failing to load photos.
+    _st = store.stats()
+    _rv = set(store.REVIEWABLE_TASK_TYPES)
+    ck("frame_boxes has no review page, so it is not counted as outstanding",
+       "frame_boxes" not in _rv and "crop_label" in _rv, sorted(_rv))
+    ck("the reviewable counts add up with the parked ones",
+       _st["n_reviewable"] + _st["n_no_surface"] == _st["n_tasks"]
+       and _st["n_reviewable_remaining"] == _st["n_reviewable"] - _st["n_reviewable_labeled"],
+       {k: _st[k] for k in ("n_tasks", "n_reviewable", "n_no_surface",
+                            "n_reviewable_remaining")})
+    ck("a corpus whose only unlabelled tasks have no page reads as finished",
+       (lambda unl: (unl == 0) == (_st["n_reviewable_remaining"] == 0))(
+           store.conn().execute(
+               "SELECT COUNT(*) n FROM tasks t LEFT JOIN labels l ON l.cand_id=t.cand_id "
+               "WHERE l.cand_id IS NULL AND t.task_type IN (%s)"
+               % ",".join("?" * len(_rv)), tuple(_rv)).fetchone()["n"]))
+    ck("the overview still reports the whole corpus where that is what it means",
+       _st["n_tasks"] >= _st["n_reviewable"])
+    _ij = (_js / "index.js").read_text(encoding="utf-8")
+    ck("and the page leads with the reviewable figure, not every task",
+       "n_reviewable" in _ij and "reviewable tasks" in _ij)
+
     _cols = {r["name"] for r in store.conn().execute("PRAGMA table_info(tasks)")}
     ck("the schema carries a position per task", {"lon", "lat"} <= _cols)
     ck("and a corpus with no positions still answers, with an empty map",
@@ -518,6 +1388,64 @@ def run(root=None, keep=False, bind_port=None):
        <= len(cl.get("/api/map?bin=0.5").get_json()["points"]))
     ck("coverage counts what has been placed",
        cl.get("/api/map").get_json()["coverage"]["n_with_coords"] >= 1)
+
+    # ---- the map and the table beside it answer the same question ----
+    # map_countries used to take only only_labelled, so the queue dropdown, the
+    # "only mine" checkbox and the chosen label narrowed the marks while the
+    # by-country table went on reporting the whole corpus. Two panels side by
+    # side, silently disagreeing, with nothing saying the table was unfiltered:
+    # on the live corpus picking one queue cut the scatter from 22,127
+    # candidates to 491 and left the table byte-identical.
+    _all_c = cl.get("/api/map?bin=1&queue=all").get_json()
+    _no_c = cl.get("/api/map?bin=1&queue=__no_such_queue__").get_json()
+    ck("the by-country table takes the queue filter, as the map does",
+       _no_c["countries"] == [] and _no_c["points"] == []
+       and len(_all_c["countries"]) >= 1,
+       "all=%d rows -> unknown queue=%d" % (len(_all_c["countries"]),
+                                            len(_no_c["countries"])))
+    _annrow = store.conn().execute("SELECT annotator FROM labels LIMIT 1").fetchone()
+    ck("and 'only mine' reaches it too, not just the marks",
+       sum(c["n"] for c in store.map_countries(annotator=_annrow["annotator"]))
+       <= sum(c["n"] for c in store.map_countries())
+       and store.map_countries(annotator="__nobody__") == [])
+    # ...but NOT by the "show" selector, which picks a measure rather than a
+    # population. This table carries cats / reviewed / candidates in separate
+    # columns; narrow it by label too and all three collapse to one repeated
+    # number under the default "confirmed cats" view and the headings lie.
+    _lab_c = cl.get("/api/map?bin=1&label=cat&only_labelled=1").get_json()
+    ck("the show selector does not collapse the table's three columns",
+       _lab_c["countries"] == _all_c["countries"]
+       and any(c["n"] != c["n_cat"] for c in _lab_c["countries"]),
+       [(c["iso3"], c["n_cat"], c["n_labelled"], c["n"])
+        for c in _lab_c["countries"][:3]])
+    ck("the table never reports fewer than the map it sits beside",
+       sum(c["n_cat"] for c in _lab_c["countries"])
+       >= sum(p["n_cat"] for p in _lab_c["points"]))
+    # a country with no cat yet is 0, not null: SUM() over a LEFT JOIN that
+    # matched nothing is NULL, and this is JSON that other things read
+    ck("every count in the table is a number, never null",
+       all(isinstance(c[k], int)
+           for c in _all_c["countries"] for k in ("n", "n_cat", "n_labelled")),
+       [c for c in _all_c["countries"] if c["n_cat"] is None][:2])
+
+    # ---- one failed asset must not cost the whole tab ----
+    # world() stored the fetch promise INCLUDING its rejection, and a rejected
+    # promise is truthy, so one 503 latched the page: the watchdog's retry
+    # re-awaited the same settled failure, never sent a second request, and
+    # only a reload recovered. draw() also wrote the table, the stat list, the
+    # readout and the note, and load() awaited the geometry before reaching it,
+    # so the counts went down with the map although they need neither.
+    ck("world() forgets a failure instead of caching the rejection",
+       "worldReady = null" in _mapjs and ".catch(function (e)" in _mapjs)
+    ck("the panels are drawn before the geometry is awaited",
+       _mapjs.index("drawPanels(j, sel)") < _mapjs.index("await world()"))
+    # the old guard expression itself, not the string "window.CR" -- the
+    # comment above the fix names it while explaining why it never worked
+    ck("a design token is read off the binding, not off window",
+       "typeof CR !== 'undefined'" in _mapjs
+       and "(window.CR && CR.tok)" not in _mapjs)
+    ck("and the country table is not silently cut short",
+       "slice(0, 60)" not in _mapjs)
 
     # ---- the paths panel, and a link that outlived its page ----
     _bj = (_js / "behaviors.js").read_text(encoding="utf-8")
@@ -1008,6 +1936,17 @@ def run(root=None, keep=False, bind_port=None):
     ck("every malformed request is a 400, never a traceback",
        all(v == 400 for v in five_hundreds.values()),
        {k: v for k, v in five_hundreds.items() if v != 400})
+    # A JSON body need not be an object. `request.get_json() or {}` guards an
+    # ABSENT body, not one of the wrong shape, and who() then called .get() on
+    # a list and raised straight out of the view: /api/undo, /api/skip and
+    # /api/unskip all answered a posted `[1, 2]` with a 500 and a traceback.
+    # The check above never caught it because every case it sends is a dict.
+    _nondict = {p_: cl.post(p_, json=[1, 2]).status_code for p_ in
+                ("/api/undo", "/api/skip", "/api/unskip", "/api/export",
+                 "/api/datasets/build")}
+    ck("a JSON body that is not an object is refused, never a 500",
+       all(v != 500 for v in _nondict.values()),
+       {k: v for k, v in _nondict.items() if v == 500})
     ck("a junk image size falls back instead of erroring",
        cl.get("/img/crop/%s?w=abc" % uA).status_code == 200)
 
@@ -1584,6 +2523,58 @@ def run(root=None, keep=False, bind_port=None):
                  ).status_code == 403)
     ck("staff still can",
        gcl.post("/api/reload", json={}, headers={"X-CSRF-Token": tok}).status_code == 200)
+
+    # ---- the operations tabs are staff-only, pages included ----
+    # They report what is on disk OUTSIDE the annotation database and some
+    # start work that costs a GPU or a disk for minutes. A reviewer has no use
+    # for them and several ways to be hurt by them, so the PAGES are gated
+    # too -- gating only the API leaves a reviewer looking at an empty console
+    # whose buttons all 403.
+    ck("a reviewer cannot open the dataset page",
+       _vcl.get("/datasets").status_code == 403)
+    ck("nor the sweep page or anything it reads",
+       _vcl.get("/sweep").status_code == 403
+       and all(_vcl.get(p_).status_code == 403 for p_ in
+               ("/api/sweep/overview", "/api/sweep/recent", "/api/sweep/crop?key=x"))
+       and b'href="/sweep"' not in _vcl.get("/").data
+       and _vcl.get("/sweep/sample").status_code == 403
+       and all(_vcl.get(p_).status_code == 403 for p_ in
+               ("/api/sweep/sample", "/api/sweep/sample/crop?store=main&row=0&v=0"))
+       and b'href="/sweep/sample"' not in _vcl.get("/").data
+       and _vcl.get("/models").status_code == 403
+       and all(_vcl.get(p_).status_code == 403 for p_ in
+               ("/api/models", "/api/models/download?gen=main&slot=detector",
+                "/api/models/demo?id=x", "/api/models/demo/img?id=x&name=preview"))
+       and _vcl.post("/api/models/demo", data={"gen": "main", "slot": "detector"},
+                     headers={"X-CSRF-Token": _vtok}).status_code == 403
+       and gcl.post("/api/models/demo", data={"gen": "main", "slot": "detector"}
+                    ).status_code == 403
+       and gcl.post("/api/models/demo", data={"gen": "main", "slot": "detector"},
+                    headers={"X-CSRF-Token": tok}).status_code in (400, 404, 503)
+       and b'href="/models"' not in _vcl.get("/").data
+       and gcl.get("/models").status_code == 200
+       and gcl.get("/sweep/sample").status_code == 200
+       and gcl.get("/sweep").status_code == 200
+       and gcl.get("/api/sweep/overview").status_code == 200)
+    ck("nor read what they would show",
+       all(_vcl.get(p_).status_code == 403 for p_ in
+           ("/api/datasets", "/api/jobs/log?job=x")))
+    ck("nor start an export",
+       _vcl.post("/api/datasets/build", json={},
+                 headers={"X-CSRF-Token": _vtok}).status_code == 403)
+    ck("nor stop or forget somebody's job",
+       _vcl.post("/api/jobs/cancel", json={"job": "x"},
+                 headers={"X-CSRF-Token": _vtok}).status_code == 403
+       and _vcl.post("/api/jobs/forget", json={"job": "x"},
+                     headers={"X-CSRF-Token": _vtok}).status_code == 403)
+    ck("and the nav does not offer a reviewer a link to a 403",
+       b"/datasets" not in _vcl.get("/").data)
+    ck("staff can open it, and their nav has no Training link any more",
+       gcl.get("/datasets").status_code == 200
+       and b'href="/datasets"' in gcl.get("/").data
+       and b"/training" not in gcl.get("/").data)
+    ck("a write there still needs the csrf token",
+       gcl.post("/api/datasets/build", json={}).status_code == 403)
 
     # ---- deferrals are listable, and are not annotations ----
     _scl, _stok = _signin("secother", "amber-lantern-88")

@@ -9,6 +9,12 @@ DEFAULT_ROOT = "<path-to-repo>"
 DEFAULT_PORT = 8611
 DOGS_DASHBOARD_PORT = 8050
 
+# The interpreter that can train. Deliberately NOT the one running this app:
+# the dashboard environment has flask and pyarrow and no torch, and it should
+# stay that way -- this process must never import ultralytics. Training runs
+# as a detached job under the interpreter named here.
+DEFAULT_TRAIN_PYTHON = "<path-to-python:yolo>"
+
 # Directories images may be served from. Anything outside these is refused.
 #
 # This is a real boundary -- it is what stops a queue file from pointing the
@@ -26,7 +32,39 @@ DEFAULT_IMAGE_ROOTS = (
     "<path-to-drives>/bobcat/street_dogs/mp/grid_runs",
     "<path-to-drives>/jackal/street_dogs_mp_jackal/grid_runs",
     "<path-to-drives>/lynx/street_dogs_mp_lynx/grid_runs",
+    "<path-to-drives>/zebra/street_dogs_photos",
+    "<path-to-drives>/macaw/street_dogs_photos",
+    "<path-to-drives>/jackal/street_dogs_photos",
 )
+
+
+def as_db_path(value, what="database path"):
+    """A filesystem path, or a TypeError naming what was handed over instead.
+
+    Both stores used to do ``str(db_path)``, which turns ANY object into its
+    repr without complaint. ``Accounts(cfg)`` -- rather than
+    ``Accounts(cfg.accounts_db)`` -- therefore opened a perfectly working
+    SQLite database in the process's working directory called
+    "<catreview.config.Config object at 0x7f...>", created its schema, and
+    left the real accounts file untouched. No exception, no accounts, and the
+    only symptom was a login that did not know anybody. Seven of those files
+    were still sitting in dashboard/ when this was written, one per run.
+
+    str and os.PathLike only, so that mistake is a TypeError at the call site
+    rather than a database nobody meant to create. bytes are refused too:
+    sqlite3 would accept them, but nothing here passes them and a mistyped
+    bytes path is likelier than a deliberate one.
+    """
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    if not isinstance(value, str):
+        raise TypeError(
+            "%s must be a str or os.PathLike, not %s -- pass the path itself "
+            "(cfg.db_path, cfg.accounts_db), not the Config object."
+            % (what, type(value).__name__))
+    if not value.strip():
+        raise TypeError("%s is empty" % what)
+    return value
 
 
 class Config:
@@ -44,6 +82,25 @@ class Config:
         self.db_path = self.labels_dir / "labels.sqlite"
         self.journal_path = self.labels_dir / "label_journal.jsonl"
         self.export_dir = self.labels_dir / "exports"
+        # Datasets built for the detector, training runs, and the job records
+        # that drive both. models/ is where ultralytics writes a run; the
+        # dashboard only ever reads it.
+        self.detect_dir = self.data_dir / "detect"
+        self.models_dir = self.root / "models"
+        self.runs_dir = self.models_dir / "runs"
+        # The cat detector sweep's store (tools/catsweep/catsweep.py): the dog
+        # sweep's layout, written by the dog repo's sweep.py run against it.
+        # The Sweep tab only ever reads it.
+        self.sweep_dir = self.data_dir / "sweep"
+        self.jobs_dir = self.data_dir / "jobs"
+        self.train_python = os.environ.get("CATDASH_TRAIN_PYTHON",
+                                           DEFAULT_TRAIN_PYTHON)
+        # ultralytics keeps its settings in ~/.config/Ultralytics/settings.json
+        # and resolves a relative `data:` path against the datasets_dir it
+        # finds there. On this box that key points at an unrelated project, so
+        # a run started from here is given its own config directory and an
+        # absolute dataset path, and never reads that file.
+        self.train_config_dir = self.data_dir / "train" / "ultralytics"
         # Own asset cache. Deliberately NOT shared with any other dashboard.
         self.cache_dir = Path(
             cache_dir or os.environ.get("CATDASH_CACHE", str(self.root / "dashboard" / "cache"))
@@ -69,6 +126,9 @@ class Config:
             self.root / "dashboard",             # the source, and the render cache
             self.root / "logs",
             self.root / "models",
+            self.data_dir / "jobs",              # job records and their logs
+            self.data_dir / "train",             # the trainer's own config dir
+            self.data_dir / "archive",           # retired runs and exports
         ))
         # Browsing view sizes.
         self.grid_thumb_px = 320      # contact-sheet tile
@@ -83,7 +143,8 @@ class Config:
         # annotation database, the exports and the rendered crops are all
         # derived from participant imagery, and none of them has a reader
         # outside the lab group.
-        for d in (self.queue_dir, self.labels_dir, self.export_dir, self.cache_dir):
+        for d in (self.queue_dir, self.labels_dir, self.export_dir, self.cache_dir,
+                  self.jobs_dir, self.train_config_dir):
             d.mkdir(parents=True, exist_ok=True)
             try:
                 d.chmod(0o750)
@@ -123,6 +184,9 @@ class Config:
     def as_dict(self):
         return {
             "root": str(self.root), "db_path": str(self.db_path),
+            "runs_dir": str(self.runs_dir), "jobs_dir": str(self.jobs_dir),
+            "sweep_dir": str(self.sweep_dir),
+            "train_python": self.train_python,
             "queue_dir": str(self.queue_dir), "cache_dir": str(self.cache_dir),
             "export_dir": str(self.export_dir), "port": self.port,
             "accounts_db": str(self.accounts_db),

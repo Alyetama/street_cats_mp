@@ -12,6 +12,16 @@
     <a href="/review">Crop review</a>
     <a href="/map">Map</a>
     <a href="/annotations">My annotations</a>
+    {# operations surfaces: they report what is on disk outside the annotation
+       database and they start work that costs a GPU or a disk, so they are
+       staff-only and the links are not offered to a reviewer who would only
+       get a 403 from them #}
+    {% if is_admin or not require_login %}
+    <a href="/datasets">Datasets</a>
+    <a href="/sweep">Sweep</a>
+    <a href="/sweep/sample">Sweep sample</a>
+    <a href="/models">Models</a>
+    {% endif %}
   </nav>
   <span class="who">
   {% if require_login %}

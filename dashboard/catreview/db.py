@@ -19,6 +19,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
+from .config import as_db_path
 from .contract import LABEL_VOCAB, BOX_LABEL_VOCAB
 from . import SCHEMA_VERSION
 
@@ -213,8 +214,9 @@ def _secure_data(path):
 
 class LabelStore:
     def __init__(self, db_path, journal_path=None):
-        self.db_path = str(db_path)
-        self.journal_path = str(journal_path) if journal_path else None
+        self.db_path = as_db_path(db_path, "LabelStore db_path")
+        self.journal_path = (as_db_path(journal_path, "LabelStore journal_path")
+                             if journal_path else None)
         self._local = threading.local()
         self._wlock = threading.Lock()
         d = os.path.dirname(self.db_path) or "."
@@ -506,14 +508,9 @@ class LabelStore:
         bin_deg = min(self.MAP_BINS, key=lambda b: abs(b - bin_deg))
 
         where, args = ["t.lon IS NOT NULL", "t.lat IS NOT NULL"], []
-        if queue and queue != "all":
-            where.append("t.queue_name = ?"); args.append(queue)
-        if annotator and annotator != "all":
-            where.append("l.annotator = ?"); args.append(annotator)
-        if label and label != "all":
-            where.append("l.label = ?"); args.append(label)
-        if only_labelled:
-            where.append("l.cand_id IS NOT NULL")
+        _w, _a = self._map_filters(queue, annotator, label, only_labelled)
+        where += _w
+        args += _a
         if bbox:
             try:
                 w, s, e, n = (float(v) for v in bbox)
@@ -548,17 +545,61 @@ class LabelStore:
             })
         return {"bin_deg": bin_deg, "points": out}
 
-    def map_countries(self, only_labelled=False):
-        """Per-country totals, for the summary beside the map."""
-        w = ["t.iso3 IS NOT NULL"]
+    def _map_filters(self, queue=None, annotator=None, label=None,
+                     only_labelled=False):
+        """The clauses the map and the table beside it have to agree on.
+
+        Shared because they did not used to be: map_countries took only
+        ``only_labelled``, so the queue dropdown, the "only mine" checkbox and
+        the chosen label narrowed the marks while the by-country table went on
+        reporting the whole corpus. The two panels sit side by side and
+        silently disagreed -- picking one queue cut the scatter from 22,127
+        candidates to 491 and left the table byte-identical, so a reviewer read
+        corpus-wide per-country counts as if they were that queue's.
+        """
+        where, args = [], []
+        if queue and queue != "all":
+            where.append("t.queue_name = ?"); args.append(queue)
+        if annotator and annotator != "all":
+            where.append("l.annotator = ?"); args.append(annotator)
+        if label and label != "all":
+            where.append("l.label = ?"); args.append(label)
         if only_labelled:
-            w.append("l.cand_id IS NOT NULL")
-        return [dict(r) for r in self.conn().execute(
+            where.append("l.cand_id IS NOT NULL")
+        return where, args
+
+    def map_countries(self, queue=None, annotator=None):
+        """Per-country totals, for the summary beside the map.
+
+        Takes the filters that choose WHICH CANDIDATES -- the queue and whose
+        work it is -- and not the ones that choose which MEASURE, because this
+        table already shows all three measures in its own columns. Narrow it by
+        label as well and `cats`, `reviewed` and `candidates` collapse to one
+        repeated number and the headings stop being true.
+
+        It used to take neither: only ``only_labelled`` reached it, so the
+        queue dropdown and the "only mine" checkbox narrowed the marks on the
+        map while this table went on reporting the whole corpus. On the live
+        data picking one queue cut the scatter from 22,127 candidates to 491
+        and left the table byte-identical, so a reviewer read corpus-wide
+        per-country counts as that queue's.
+        """
+        where, args = ["t.iso3 IS NOT NULL"], []
+        _w, _a = self._map_filters(queue, annotator)
+        where += _w
+        args += _a
+        # SUM() over a LEFT JOIN that matched nothing is NULL, not 0, so a
+        # country with no cat yet came back as "n_cat": null. The page happened
+        # to survive it -- its num() turns null into 0 -- but this is JSON other
+        # things read, and map_points already coalesces. A count of none is 0.
+        return [{"iso3": r["iso3"], "n": r["n"],
+                 "n_cat": r["n_cat"] or 0, "n_labelled": r["n_labelled"] or 0}
+                for r in self.conn().execute(
             "SELECT t.iso3, COUNT(*) n, SUM(l.label = 'cat') n_cat, "
             "       SUM(l.cand_id IS NOT NULL) n_labelled "
             "FROM tasks t LEFT JOIN labels l ON l.cand_id = t.cand_id "
-            "WHERE " + " AND ".join(w) +
-            " GROUP BY t.iso3 ORDER BY n_cat DESC, n DESC LIMIT 250")]
+            "WHERE " + " AND ".join(where) +
+            " GROUP BY t.iso3 ORDER BY n_cat DESC, n DESC LIMIT 250", args)]
 
     def match_count(self, queue=None, task_type=None, annotator=None,
                     source_pool=None, filters=None, include_skipped=False):
@@ -1166,6 +1207,22 @@ class LabelStore:
         return {"cand_id": cand_id, "label": (prev or {}).get("label")}
 
     # -- reporting ------------------------------------------------------
+    # Task types this dashboard can actually serve to a reviewer.
+    #
+    # frame_boxes is deliberately absent. Commit 6b742f8 removed the grid
+    # triage and frame boxes PAGES and left their tasks in the database on
+    # purpose -- they are real rows somebody may want later -- but nothing
+    # serves them, so counting them as outstanding work reports a backlog
+    # nobody can clear. On the live corpus that is 5,749 of 22,374 tasks: the
+    # overview read "74% done, 5,749 still to judge", a reviewer opened Crop
+    # review, was told "Nothing more to show here", and reported the dashboard
+    # as broken. It was not; crop_label was 16,625 of 16,625 done.
+    #
+    # NOT in contract.py: that file is the frozen interface shared with the
+    # mining track, and which pages this dashboard happens to have is none of
+    # that track's business.
+    REVIEWABLE_TASK_TYPES = ("crop_label",)
+
     def stats(self, queue=None, task_type=None):
         """Aggregates for a page opened deliberately.
 
@@ -1192,8 +1249,21 @@ class LabelStore:
         n_seq = self.conn().execute(
             "SELECT COUNT(DISTINCT l.seq) n FROM labels l JOIN tasks t ON t.cand_id=l.cand_id"
             + w, a).fetchone()["n"]
+        # The same two counts again, over the task types that have a page.
+        # n_tasks/n_labeled keep their meaning -- every task in the database --
+        # because the export, the map and the queue table all mean that by it.
+        done_by_type = {r["task_type"]: r["n"] for r in self.conn().execute(
+            "SELECT t.task_type, COUNT(*) n FROM tasks t "
+            "JOIN labels l ON l.cand_id=t.cand_id" + w + " GROUP BY t.task_type", a)}
+        rv = set(self.REVIEWABLE_TASK_TYPES)
+        n_rv = sum(n for k, n in by_type.items() if k in rv)
+        n_rv_done = sum(n for k, n in done_by_type.items() if k in rv)
         return {"n_tasks": tot, "n_labeled": done, "n_remaining": tot - done,
                 "by_label": by_label, "by_task_type": by_type,
+                "n_reviewable": n_rv, "n_reviewable_labeled": n_rv_done,
+                "n_reviewable_remaining": n_rv - n_rv_done,
+                "n_no_surface": tot - n_rv,
+                "reviewable_task_types": list(self.REVIEWABLE_TASK_TYPES),
                 "n_sequences_labeled": n_seq, "schema_version": self.schema_version()}
 
     def analytics(self, queue=None, annotator=None, days=30, agreement_for="all"):

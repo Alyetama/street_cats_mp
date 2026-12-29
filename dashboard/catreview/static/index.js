@@ -26,20 +26,43 @@ function render(a) {
   renderAlerts(a.unreachable_image_roots || [], a.n_unreachable_tasks);
 
   // -- the one number the page leads with --------------------------------
-  el('k-labelled').textContent = CH.fmt(t.n_labeled);
+  // Progress is reported over the tasks this dashboard can actually serve.
+  // Counting the rest made the headline a number nobody could move: the page
+  // said 74% and "5,749 still to judge" while crop review -- the only review
+  // surface there is -- was finished, so a reviewer followed the backlog to an
+  // empty page and reasonably read it as the dashboard being broken.
+  const total = (t.n_reviewable === undefined) ? t.n_tasks : t.n_reviewable;
+  const labelled = (t.n_reviewable_labeled === undefined)
+    ? t.n_labeled : t.n_reviewable_labeled;
+  const parked = t.n_no_surface || 0;
+  el('k-labelled').textContent = CH.fmt(labelled);
   el('k-meter').innerHTML = '';
-  el('k-meter').appendChild(CH.meter(t.n_labeled, t.n_tasks));
+  el('k-meter').appendChild(CH.meter(labelled, total));
   el('k-meterfoot').textContent =
-    CH.pct(t.n_labeled, t.n_tasks).toFixed(1) + '% of ' + CH.fmt(t.n_tasks) + ' tasks' +
+    CH.pct(labelled, total).toFixed(1) + '% of ' + CH.fmt(total) + ' reviewable tasks' +
     (t.n_crop_adjusted ? ' · ' + CH.fmt(t.n_crop_adjusted) + ' with a corrected crop' : '');
 
-  el('k-remaining').textContent = CH.fmt(t.n_remaining);
+  el('k-remaining').textContent = CH.fmt(
+    t.n_reviewable_remaining === undefined ? t.n_remaining : t.n_reviewable_remaining);
   // tasks still unlabelled, by type -- not labels written, which is what this
   // line used to show underneath the "still to judge" figure
+  // Only the types that have a page. The others are named separately below,
+  // as parked rather than outstanding, because listing them here is what made
+  // "still to judge" a promise the dashboard could not keep.
+  const rvTypes = t.reviewable_task_types || [];
+  const rvLeft = Object.entries(a.remaining_by_task_type || {})
+    .filter(([k]) => !rvTypes.length || rvTypes.indexOf(k) !== -1);
   el('k-remaining-foot').textContent =
-    Object.entries(a.remaining_by_task_type || {})
-      .map(([k, v]) => CH.fmt(v) + ' ' + k).join(' · ') ||
-    (t.n_tasks ? 'nothing left in this queue' : 'no tasks imported');
+    rvLeft.map(([k, v]) => CH.fmt(v) + ' ' + k).join(' · ') ||
+    (t.n_tasks ? 'nothing left to review in this queue' : 'no tasks imported');
+  const park = el('k-parked');
+  if (park) {
+    park.textContent = parked
+      ? CH.fmt(parked) + ' task(s) have no review page on this dashboard and are '
+        + 'not counted above. They stay in the database for the export.'
+      : '';
+    park.hidden = !parked;
+  }
   el('k-seq').textContent = CH.fmt(t.n_sequences_labeled);
 
   CR.kv(el('k-who'), (a.by_annotator || []).map(w => [

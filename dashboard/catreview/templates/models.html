@@ -1,0 +1,121 @@
+{% extends "base.html" %}{% block title %}catreview · models{% endblock %}
+{% macro mb(n) %}{% if n %}{{ "{:,.0f}".format(n / 1048576) }} MB{% else %}&mdash;{% endif %}{% endmacro %}
+{% macro pct(s) %}{{ "%.1f"|format(s.value * 100) }}%{% if s.of %} <span class="mof">{{ "{:,}".format(s.n) }} of {{ "{:,}".format(s.of) }}</span>{% endif %}{% endmacro %}
+{% block body %}
+<h1>Models</h1>
+<p class="sub">The two models each sweep ran with: the <b>detector</b> that boxes animals in a
+  street photo, and the <b>cat gate</b> that says which of those boxes are cats. Download the
+  file, or drop a picture on a model to see what it makes of it. Pictures you drop are not kept.</p>
+
+{% if not gens %}
+<div class="panel">
+  <div class="sh">no models to show yet</div>
+  <p class="note">A model appears here once a sweep store names it. Nothing has been swept on
+    this machine.</p>
+</div>
+{% else %}
+<div class="modelbar">
+  <div class="segmented" role="tablist" aria-label="Generation" id="m-gens"
+       data-upload-mb="{{ upload_mb }}"
+       {% if gens|length < 2 %}hidden{% endif %}>
+    {% for g in gens %}<button class="btn{% if g.key == gen %} on{% endif %}" type="button" role="tab"
+      aria-selected="{{ 'true' if g.key == gen else 'false' }}"
+      data-gen="{{ g.key }}">{{ g.label }}{% if loop.first %} · latest{% endif %}</button>{% endfor %}
+  </div>
+  <span class="micro" id="m-when"></span>
+</div>
+
+{% for g in gens %}
+<section class="modelgen" data-gen="{{ g.key }}" data-created="{{ g.created }}"
+         {% if g.key != gen %}hidden{% endif %}>
+  <div class="grid">
+  {% for m in (g.detector, g.gate) %}
+    <article class="panel g6 mcard" data-gen="{{ g.key }}" data-slot="{{ m.slot }}"
+             {% if m.slot == 'detector' %}data-floor="{{ g.gate.settings.floor if g.gate.settings.floor is not none else 0.05 }}"{% endif %}>
+      <div class="sh">{{ 'Detector' if m.slot == 'detector' else 'Cat gate' }}
+        <span class="grow"></span>
+        {% if m.slot == 'gate' and gens|length > 1 %}<span class="micro">same gate in every generation</span>{% endif %}
+      </div>
+      <h2 class="mname">{{ m.name or 'not named' }}</h2>
+      <p class="note">
+        {% if m.slot == 'detector' %}Finds animals in a whole street photo and draws a box round each.
+          {% if m.swept and m.swept.boxes %}The sweep stored {{ "{:,}".format(m.swept.boxes) }} boxes
+          from {{ "{:,}".format(m.swept.photos) }} photos.{% endif %}
+        {% else %}Looks at one box at a time and scores how likely it is a cat; {{ "%.3f"|format(m.settings.threshold) if m.settings.threshold is not none else '?' }} or more counts as a cat.
+          {% if m.swept and m.swept.judged %}It judged {{ "{:,}".format(m.swept.judged) }} of this
+          generation's boxes and kept {{ "{:,}".format(m.swept.cats) }} as cats.{% endif %}
+        {% endif %}
+      </p>
+
+      {% if not m.available %}
+      <p class="note warn">This model's file is not on this machine, so it cannot be downloaded or
+        tried here.</p>
+      {% else %}
+      <dl class="kv">
+        <dt>file</dt><dd>{{ m.file }} · {{ mb(m.bytes) }}</dd>
+        <dt>run</dt><dd>{{ m.run }}</dd>
+        <dt>saved</dt><dd>{{ m.modified or '—' }}</dd>
+        {% if m.slot == 'detector' %}
+        <dt>swept at</dt><dd>{{ m.settings.imgsz }} px · score {{ m.settings.conf }} and up{% if m.settings.classes_kept %} · {{ m.settings.classes_kept|join(', ') }} boxes only{% endif %}</dd>
+        {% else %}
+        <dt>input</dt><dd>{{ m.settings.res }} px crop{% if m.settings.floor is not none %} · boxes scoring {{ m.settings.floor }} and up{% endif %}</dd>
+        <dt>needs</dt><dd>{{ m.settings.backbone or 'DINOv3 ViT-L/16' }}</dd>
+        {% endif %}
+        {% if m.sha256 %}<dt>sha-256</dt><dd class="msha" title="{{ m.sha256 }}">{{ m.sha256[:16] }}…</dd>{% endif %}
+      </dl>
+
+      {% if m.scores %}
+      <ul class="mscores" aria-label="Test scores">
+        {% for s in m.scores %}<li><span class="mval">{{ pct(s) if s.label != 'AUC' else "%.3f"|format(s.value) }}</span>
+          <span class="mlab">{{ s.label }}</span></li>{% endfor %}
+      </ul>
+      <p class="mhint mtests">{% if m.slot == 'detector' %}On held-out test frames, at the sweep's settings.{% else %}Five-fold cross-validation on labelled crops.{% endif %}</p>
+      {% endif %}
+
+      <div class="mactions">
+        <a class="btn primary" download="{{ m.download_name }}"
+           href="/api/models/download?gen={{ g.key }}&amp;slot={{ m.slot }}">Download {{ '.pt' if m.slot == 'detector' else '.tar' }} · {{ mb(m.bytes) }}</a>
+        {% if m.slot == 'gate' %}<span class="mhint">the trained part; the backbone is not included</span>{% endif %}
+      </div>
+
+      {% if m.demo %}
+      <div class="mdrop" role="button" tabindex="0"
+           aria-label="Try the {{ 'detector' if m.slot == 'detector' else 'cat gate' }}: drop a picture here, or press Enter to choose one">
+        <input type="file" accept="image/jpeg,image/png,image/webp" hidden>
+        <b>Drop a picture here</b>
+        <span>or click to choose one &middot; JPEG or PNG, up to {{ upload_mb }} MB</span>
+        <span class="mhow">{% if m.slot == 'detector' %}Boxes come back in about 15 seconds.{% else %}This generation's detector finds the boxes, then the gate scores each: about 30 seconds.{% endif %}</span>
+      </div>
+      <p class="mstatus" role="status" aria-live="polite" hidden></p>
+      <div class="mresult" hidden></div>
+      {% else %}
+      <p class="note">The demo is not set up on this machine.</p>
+      {% endif %}
+      {% endif %}
+    </article>
+  {% endfor %}
+  </div>
+</section>
+{% endfor %}
+
+<p class="note mfoot">A demo starts the model for one picture and stops it again; nothing stays
+  loaded. It uses the graphics card only when the card has plenty of room free, and the processor
+  otherwise, which takes two to three times as long. It runs the <code>.pt</code> file, where the
+  sweep ran a compiled copy of it, so a score here can differ from the sweep's in the second
+  decimal. One demo runs at a time.</p>
+
+<div id="m-full" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="m-full-cap">
+  <div class="modalinner wide">
+    <div class="toolrow">
+      <div class="sh" id="m-full-cap">picture</div>
+      <span class="grow"></span>
+      <button class="btn ghost" type="button" id="m-full-close">Close</button>
+    </div>
+    <div id="m-full-stage"></div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+{% if gens %}<script src="{{ asset('models.js') }}"></script>{% endif %}
+{% endblock %}

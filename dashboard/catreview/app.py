@@ -6,10 +6,13 @@ the dogs dashboard's 8050), separate asset cache.
 """
 import json
 import os
+import sys
 import time
 
 from flask import (Flask, Response, abort, jsonify, render_template, request,
                    send_file)
+
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import SCHEMA_VERSION, __version__
 from .config import DOGS_DASHBOARD_PORT, Config
@@ -18,6 +21,12 @@ from .contract import (BOX_LABEL_VOCAB, LABEL_VOCAB, TASK_TYPES,
 from .accounts import Accounts
 from .db import LabelStore
 from .export import export_all
+from . import datasets as dsmod
+from . import jobs as jobsmod
+from . import sweep as swmod
+from . import catmap as cmmod
+from . import sweepsample as ssmod
+from . import shelf as shmod
 from .imaging import CROP_PAD_FRAC, Renderer, probe_size
 from .queues import load_into
 from . import auth as authmod
@@ -41,6 +50,16 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     app.config["CATDASH"] = cfg
     store = LabelStore(cfg.db_path, cfg.journal_path)
     rend = Renderer(cfg)
+    # Work that outlives a request. Reading only -- nothing is started at
+    # import time -- so constructing it costs a mkdir.
+    jobstore = jobsmod.JobStore(cfg.jobs_dir)
+    # Where this package's own command-line programs live. Derived from the
+    # package, NOT from cfg.root: --root names the DATA root and the two are
+    # only the same by convention. The selftest runs against a temp root with
+    # no source tree under it, and so does anyone who points --db or --root
+    # somewhere else, and a job assembled from cfg.root would run a script
+    # that is not there.
+    dashboard_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     app.config["STORE"] = store
     app.config["RENDERER"] = rend
     app.config["DEFAULT_ANNOTATOR"] = annotator
@@ -104,6 +123,18 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             ok=False,
             error="That is more writes than this account is allowed in a "
                   "minute. Wait a moment and try again."), 429
+
+    def _body():
+        """The posted JSON object, or an empty one.
+
+        `_body()` guards an ABSENT body, not one of
+        the wrong shape: `[1, 2]` is truthy, so every caller that went on to
+        do .get() on it raised AttributeError straight out of the view and
+        answered 500 with a traceback. /api/undo, /api/skip and /api/unskip all
+        did, from the first commit in this repository.
+        """
+        b = request.get_json(silent=True)
+        return b if isinstance(b, dict) else {}
 
     def _int(value, default, lo=None, hi=None):
         """A query parameter is whatever the caller typed. int('abc') raised
@@ -239,8 +270,13 @@ def create_app(cfg=None, annotator="anon", require_login=True):
                 return u["username"]
         a = request.args.get("annotator")
         if not a:
-            body = request.get_json(silent=True) or {}
-            a = body.get("annotator")
+            # A JSON body is whatever was posted, and `[1, 2]` is truthy: the
+            # `or {}` guards an absent body, not a body of the wrong shape, so
+            # .get() raised straight out of here and became a 500 with a
+            # traceback. Reachable from every write route that meters before it
+            # validates -- /api/undo, /api/skip and /api/unskip among them.
+            body = request.get_json(silent=True)
+            a = body.get("annotator") if isinstance(body, dict) else None
         return a or app.config["DEFAULT_ANNOTATOR"]
 
     # os.path.exists on the four image drives is a spinning-disk stat(); doing
@@ -443,6 +479,18 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             parts = raw.split(",")
             if len(parts) == 4:
                 bbox = parts
+        layer = request.args.get("layer")
+        if layer:
+            # the detector's cats (catmap.py), not the candidates: a store's
+            # own file, binned the same way. Nobody labelled these, so the
+            # queue, label and "only mine" filters have nothing to narrow.
+            res = cmmod.points(cfg, layer, request.args.get("bin", 1.0), bbox,
+                               store.MAP_BINS)
+            if res is None:
+                abort(404)
+            res["bins"] = list(store.MAP_BINS)
+            res["label_vocab"] = list(LABEL_VOCAB)
+            return jsonify(res)
         mine = request.args.get("mine") in ("1", "true")
         res = store.map_points(
             bin_deg=request.args.get("bin", 1.0),
@@ -451,8 +499,12 @@ def create_app(cfg=None, annotator="anon", require_login=True):
             label=request.args.get("label"),
             only_labelled=request.args.get("only_labelled") in ("1", "true"),
             bbox=bbox)
+        # the filters that pick which candidates, not which measure: this
+        # table carries cats / reviewed / candidates in its own columns, so
+        # narrowing it by label would collapse all three into one number
         res["countries"] = store.map_countries(
-            only_labelled=request.args.get("only_labelled") in ("1", "true"))
+            queue=request.args.get("queue"),
+            annotator=who() if mine else None)
         res["coverage"] = store.coord_coverage()
         res["bins"] = list(store.MAP_BINS)
         res["label_vocab"] = list(LABEL_VOCAB)
@@ -461,7 +513,8 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     @app.route("/map")
     def map_page():
         return render_template("map.html", cfg=cfg, vocab=LABEL_VOCAB,
-                               queues=public_queues(), version=__version__)
+                               queues=public_queues(), version=__version__,
+                               layers=cmmod.layers(cfg))
 
     @app.route("/api/filter_options")
     def api_filter_options():
@@ -576,7 +629,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         refusal = staff_only()
         if refusal:
             return refusal
-        body = request.get_json(silent=True) or {}
+        body = _body()
         rep = load_into(store, cfg.queue_dir, only=body.get("queue"))
         return jsonify(loaded=rep, queues=public_queues())
 
@@ -777,7 +830,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         shares one second with everything else in it, so it could take rows
         from a neighbouring batch. Each withdrawal is the audited delete path.
         """
-        b = request.get_json(silent=True) or {}
+        b = _body()
         ids = _id_list(b.get("cand_ids"))[:BATCH_MAX]
         slow = _too_fast(len(ids) or 1)
         if slow:
@@ -818,7 +871,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         with the highest priority, so the next server round-trip returned it
         immediately and the reviewer saw the same picture again.
         """
-        b = request.get_json(silent=True) or {}
+        b = _body()
         cands = _id_list(b.get("cand_ids"))
         if not cands and isinstance(b.get("cand_id"), str) and b["cand_id"]:
             cands = [b["cand_id"]]
@@ -846,14 +899,14 @@ def create_app(cfg=None, annotator="anon", require_login=True):
     @app.route("/api/release", methods=["POST"])
     def api_release():
         """Give back a page of leases -- sent when a grid page is closed."""
-        b = request.get_json(silent=True) or {}
+        b = _body()
         a = who()
         n = store.release_many(_id_list(b.get("cand_ids"))[:BATCH_MAX], a)
         return jsonify(ok=True, released=n)
 
     @app.route("/api/unskip", methods=["POST"])
     def api_unskip():
-        b = request.get_json(silent=True) or {}
+        b = _body()
         # metered like every other write: with no cand_id this deletes every
         # deferral the reviewer holds, which is the bulk path of the two
         slow = _too_fast()
@@ -992,7 +1045,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         slow = _too_fast()
         if slow:
             return slow
-        b = request.get_json(silent=True) or {}
+        b = _body()
         a = who()
         # scoped to the page the reviewer is on: `z` in crop review must not
         # reach back to a frame annotation made earlier in the session
@@ -1015,7 +1068,7 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         refusal = staff_only()
         if refusal:
             return refusal
-        b = request.get_json(silent=True) or {}
+        b = _body()
         if not isinstance(b, dict):
             return jsonify(ok=False, error="a JSON object is required"), 400
         try:
@@ -1030,6 +1083,365 @@ def create_app(cfg=None, annotator="anon", require_login=True):
         rep = export_all(store, cfg, date=date, val_frac=val_frac,
                          queue=b.get("queue"), copy_images=bool(b.get("copy_images")))
         return jsonify(rep)
+
+
+    # ---------------- datasets ----------------
+    #
+    # An operations surface. It reports what is on disk OUTSIDE the annotation
+    # database and starts work that costs a disk for minutes, so everything
+    # here is staff-only -- the page as well as the routes. A reviewer has no
+    # use for it and several ways to be hurt by it, and `models/` and
+    # `data/jobs/` are in cfg.denied_roots precisely so that no general
+    # picture route can reach what it describes.
+
+    def staff_page():
+        """The page equivalent of staff_only(): 403 rather than a JSON body."""
+        if not staff():
+            abort(403)
+
+    def _job_row(rec):
+        """A job as the browser may see it.
+
+        Deliberately narrower than job.json: never the environment, never the
+        working directory, and `argv` only for staff -- which is everyone who
+        can reach these routes, but the rule is written where it is enforced
+        rather than assumed from the gate above.
+        """
+        if not rec:
+            return None
+        row = {k: rec.get(k) for k in
+               ("id", "lane", "state", "who", "started_at", "ended_at",
+                "exit_code", "detached", "note")}
+        row["running"] = rec.get("state") == "running"
+        row["meta"] = rec.get("meta") or {}
+        row["progress"] = jobstore.progress(rec) if row["running"] else None
+        row["argv"] = rec.get("argv")
+        return row
+
+    def _lanes():
+        """Who holds each lane, and whether work started now would survive a
+        restart of this service. The second is not decoration: it is the
+        difference between `systemctl restart` being safe and costing an hour
+        of GPU time, and an operator cannot know it from anywhere else."""
+        return {"holders": {ln: _job_row(jobstore.lane_holder(ln))
+                            for ln in jobsmod.LANES},
+                "detaches": jobsmod.can_detach()}
+
+    @app.route("/datasets")
+    def datasets_page():
+        staff_page()
+        return render_template("datasets.html", cfg=cfg, version=__version__,
+                               queues=public_queues())
+
+    @app.route("/api/datasets")
+    def api_datasets():
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        try:
+            val_frac = float(request.args.get("val_frac", 0.2))
+        except (TypeError, ValueError):
+            val_frac = 0.2
+        val_frac = max(0.0, min(1.0, val_frac))
+        queue = request.args.get("queue")
+        return jsonify(
+            exports=dsmod.list_exports(cfg),
+            preview=dsmod.preview(store, cfg, val_frac=val_frac, queue=queue),
+            jobs=[_job_row(j) for j in jobstore.listing(limit=12, lane="export")],
+            lanes=_lanes(),
+            export_dir=str(cfg.export_dir),
+            sets=dsmod.model_sets(cfg),
+        )
+
+    @app.route("/api/datasets/build", methods=["POST"])
+    def api_datasets_build():
+        """Start an export as a detached job.
+
+        NOT the synchronous /api/export, which is kept for the CLI and for the
+        overview button: a real export is ~15,400 symlinks and ~100 crop
+        re-cuts off four drives, and this site is served through a tunnel whose
+        origin timeout cuts the request off long before that finishes -- the
+        browser gets an error for work that is still running and still writing.
+        """
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        # Shape first, then the meter: _too_fast calls who(), which reads the
+        # body, so a malformed one must be refused before anything touches it.
+        b = _body()
+        if not isinstance(b, dict):
+            return jsonify(ok=False, error="a JSON object is required"), 400
+        slow = _too_fast(5)
+        if slow:
+            return slow
+        try:
+            val_frac = float(b.get("val_frac", 0.2))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="val_frac must be a number between 0 and 1"), 400
+        if not (0.0 <= val_frac <= 1.0):
+            return jsonify(ok=False, error="val_frac must be between 0 and 1"), 400
+        queue = b.get("queue")
+        if queue is not None and not isinstance(queue, str):
+            return jsonify(ok=False, error="queue must be a name"), 400
+        if queue and queue != "all" and queue not in {q["queue_name"] for q in public_queues()}:
+            return jsonify(ok=False, error="no such queue"), 400
+
+        # argv is assembled here from values this process chose or clamped --
+        # never a string the browser sent. The job runner quotes each element
+        # separately, so even if one slipped through it is an argument.
+        argv = [sys.executable, os.path.join(dashboard_dir, "run_dashboard.py"),
+                "--root", str(cfg.root), "export", "--val-frac", "%g" % val_frac]
+        if queue and queue != "all":
+            argv += ["--queue", queue]
+        if b.get("copy_images"):
+            argv += ["--copy-images"]
+        try:
+            res = jobstore.submit("export", argv, who=who(),
+                                  meta={"kind": "export", "val_frac": val_frac,
+                                        "queue": queue or "all"},
+                                  cwd=cfg.root)
+        except jobsmod.JobError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        if not res["ok"]:
+            return jsonify(ok=False, error=res["error"],
+                           holder=_job_row(res.get("holder"))), 409
+        return jsonify(ok=True, job=_job_row(res["job"]))
+
+    @app.route("/sweep")
+    def sweep_page():
+        staff_page()
+        return render_template("sweep.html", cfg=cfg, version=__version__,
+                               cmds=swmod.page_commands(cfg))
+
+    @app.route("/api/sweep/overview")
+    def api_sweep_overview():
+        """The cat detector sweep: its plan, its live status.json, the cat
+        counts at the detector's count threshold, and the cat gate stage.
+        Read-only; nothing here starts or stops a sweep."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        return jsonify(swmod.overview(cfg, request.args.get("store")))
+
+    @app.route("/api/sweep/recent")
+    def api_sweep_recent():
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        return jsonify(swmod.recent(cfg, request.args.get("store")))
+
+    @app.route("/api/sweep/crop")
+    def api_sweep_crop():
+        """One detection from the live strip, by the key /api/sweep/recent
+        issued. The frame path is the server's own (the worklist's drive
+        root), and it still has to pass path_allowed."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        t = swmod.crop_task(request.args.get("key", ""))
+        if t is None:
+            return jsonify(ok=False, error="no such detection"), 404
+        if not cfg.path_allowed(t["frame_path"]):
+            return jsonify(ok=False, error="frame outside the image roots"), 403
+        try:
+            if request.args.get("view") == "context":
+                return _serve(rend.context(t, maxdim=_int(request.args.get("w"), 1400,
+                                                          lo=16, hi=IMG_MAXDIM)), max_age=3600)
+            return _serve(rend.crop(t, _int(request.args.get("w"), 320, lo=16, hi=1600)),
+                          max_age=3600)
+        except FileNotFoundError:
+            return jsonify(ok=False, error="source image not on disk"), 404
+
+    @app.route("/sweep/sample")
+    def sweep_sample_page():
+        staff_page()
+        return render_template("sweep_sample.html", cfg=cfg, version=__version__,
+                               sources=ssmod.sources(cfg), kinds=ssmod.KINDS,
+                               sorts=ssmod.SORTS, sizes=ssmod.SIZES)
+
+    @app.route("/api/sweep/sample")
+    def api_sweep_sample():
+        """A random sample of one store's boxes, filtered by which model's
+        results (the detector's boxes, the gate's verdicts), by either score
+        and by country. Read-only."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        a = request.args
+        res = ssmod.sample(cfg, a.get("store"), kind=a.get("kind"),
+                           det_lo=a.get("det_lo"), det_hi=a.get("det_hi"),
+                           gate_lo=a.get("gate_lo"), gate_hi=a.get("gate_hi"),
+                           country=a.get("country"), sort=a.get("sort"),
+                           n=a.get("n"), seed=a.get("seed"))
+        if res is None:
+            return jsonify(ok=False, error="no such sweep store"), 404
+        return jsonify(res)
+
+    @app.route("/api/sweep/sample/crop")
+    def api_sweep_sample_crop():
+        """One box of a sample, by store and row of the store's index. The
+        frame path is looked up on the server and still has to pass
+        path_allowed."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        t, why = ssmod.crop_task(cfg, request.args.get("store", ""), request.args.get("row"),
+                                 request.args.get("v", ""))
+        if t is None:
+            if why == "stale":
+                return jsonify(ok=False, error="the index was rebuilt: draw a new sample"), 410
+            return jsonify(ok=False, error="no such box"), 404
+        if not cfg.path_allowed(t["frame_path"]):
+            return jsonify(ok=False, error="frame outside the image roots"), 403
+        try:
+            if request.args.get("view") == "context":
+                return _serve(rend.context(t, maxdim=_int(request.args.get("w"), 1400,
+                                                          lo=16, hi=IMG_MAXDIM)), max_age=3600)
+            return _serve(rend.crop(t, _int(request.args.get("w"), 320, lo=16, hi=1600)),
+                          max_age=3600)
+        except FileNotFoundError:
+            return jsonify(ok=False, error="source image not on disk"), 404
+
+    # ---------------- models ----------------
+    #
+    # The models each sweep ran with: their files, and a demo of each. Staff
+    # only, all of it -- a download hands out weights and a demo starts a
+    # process that loads one.
+    demos = shmod.Demos(cfg)
+
+    @app.route("/models")
+    def models_page():
+        staff_page()
+        rows = shmod.gens(cfg)
+        want = request.args.get("gen")
+        return render_template("models.html", cfg=cfg, version=__version__, gens=rows,
+                               gen=want if any(g["key"] == want for g in rows)
+                               else (rows[0]["key"] if rows else None),
+                               upload_mb=shmod.UPLOAD_MAX // 2 ** 20)
+
+    @app.route("/api/models")
+    def api_models():
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        return jsonify(gens=shmod.gens(cfg))
+
+    @app.route("/api/models/download")
+    def api_models_download():
+        """A generation's detector weights as they are, or its gate as a tar
+        of the trained part. Asked for by generation and slot, never by path."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        key, slot = request.args.get("gen", ""), request.args.get("slot", "")
+        if slot == "detector":
+            got = shmod.detector_file(cfg, key)
+            if got is None:
+                return jsonify(ok=False, error="no such model file"), 404
+            r = send_file(str(got[0]), mimetype="application/octet-stream",
+                          as_attachment=True, download_name=got[1], conditional=True)
+        elif slot == "gate":
+            got = shmod.gate_tar(cfg, key)
+            if got is None:
+                return jsonify(ok=False, error="no such model file"), 404
+            r = Response(got[0], mimetype="application/x-tar")
+            r.headers["Content-Length"] = str(got[1])
+            r.headers["Content-Disposition"] = 'attachment; filename="%s"' % got[2]
+        else:
+            return jsonify(ok=False, error="no such model"), 404
+        r.headers["Cache-Control"] = "private, no-store"
+        return r
+
+    @app.route("/api/models/demo", methods=["POST"])
+    def api_models_demo_start():
+        """Start a demo of one model on one uploaded picture. Answers at once
+        with the run's id; the page asks /api/models/demo?id= for the rest."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        # a photograph is larger than any other body this app accepts
+        request.max_content_length = shmod.UPLOAD_MAX + 1024 * 1024
+        try:
+            f = request.files.get("image")
+            data = f.read(shmod.UPLOAD_MAX + 1) if f else b""
+        except RequestEntityTooLarge:
+            return jsonify(ok=False, error="the picture is larger than %d MB"
+                                           % (shmod.UPLOAD_MAX // 2 ** 20)), 413
+        rid, why = demos.start(request.form.get("gen", ""), request.form.get("slot", ""), data)
+        if why:
+            return jsonify(ok=False, error=why[1]), why[0]
+        return jsonify(ok=True, id=rid)
+
+    @app.route("/api/models/demo")
+    def api_models_demo():
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        v = demos.view(request.args.get("id", ""))
+        if v is None:
+            return jsonify(ok=False, error="no such demo run (they are kept a short while)"), 404
+        return jsonify(v)
+
+    @app.route("/api/models/demo/img")
+    def api_models_demo_img():
+        """A picture a demo run made: the frame's preview, or the crop the
+        gate saw of one box. Held in memory with the run, never a file."""
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        data = demos.image(request.args.get("id", ""), request.args.get("name", ""))
+        if data is None:
+            return jsonify(ok=False, error="no such picture"), 404
+        r = Response(data, mimetype="image/jpeg")
+        r.headers["Cache-Control"] = "private, max-age=600"
+        return r
+
+    # ---------------- jobs ----------------
+
+    @app.route("/api/jobs/log")
+    def api_jobs_log():
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        try:
+            tail = jobstore.log_tail(request.args.get("job", ""))
+        except jobsmod.JobError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        job = jobstore.get(request.args.get("job", ""))
+        return jsonify(ok=True, log=tail["text"], size=tail["size"],
+                       job=_job_row(job))
+
+    @app.route("/api/jobs/cancel", methods=["POST"])
+    def api_jobs_cancel():
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        slow = _too_fast(2)
+        if slow:
+            return slow
+        b = _body()
+        try:
+            res = jobstore.cancel((b or {}).get("job", ""))
+        except jobsmod.JobError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        if not res["ok"]:
+            return jsonify(ok=False, error=res["error"]), 409
+        return jsonify(ok=True, job=_job_row(res["job"]))
+
+    @app.route("/api/jobs/forget", methods=["POST"])
+    def api_jobs_forget():
+        refusal = staff_only()
+        if refusal:
+            return refusal
+        slow = _too_fast(2)
+        if slow:
+            return slow
+        b = _body()
+        try:
+            jobstore.forget((b or {}).get("job", ""))
+        except jobsmod.JobError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(ok=True)
 
     # ---------------- images ----------------
     # The largest dimension any view may be asked for. Panoramas are
