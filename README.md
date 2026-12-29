@@ -134,3 +134,7 @@ in `.git/hooks/pre-push`.
 
 `.gitignore` keeps all of them out, along with any `.env`, key, parquet or
 SQLite file.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
