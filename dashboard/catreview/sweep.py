@@ -32,6 +32,7 @@ under data/sweep or a drive root is ever sent to the browser: drives,
 regions and cells are labels, and a crop is asked for by a key the server
 issued.
 """
+import hashlib
 import json
 import os
 import random
@@ -48,13 +49,16 @@ LIST_TTL_S = 10.0        # how long a listing of the shard tree is reused
 RECENT_FILES = 40        # newest det shards the live-detections strip looks at
 RECENT_N = 24            # tiles offered to the page
 KEYS_MAX = 4096          # crop keys remembered, newest first out last (every viewer shares them)
+SAVE_EVERY_S = 300.0     # a store whose shards keep changing has its counts written at most this often
+DISK_V = 1               # layout of the counts file; another number is ignored and rewritten
 
 _lock = threading.Lock()
 
 
 def _fresh_cache(root=None):
     return {"files": {}, "listing": None, "listed_at": 0.0, "plan": None, "plan_mtime": None,
-            "root": root, "thr": None, "distinct": None}
+            "root": root, "thr": None, "distinct": None,
+            "disk": None, "dirty": False, "saved_at": 0.0}
 
 
 _cache = _fresh_cache()     # the store being read; _use() swaps it, under _lock
@@ -62,10 +66,131 @@ _caches = {}                # one per store, so two viewers on two stores do not
 _keys = OrderedDict()       # crop keys recent() issued, every store
 
 
-def _use(store):
-    """Point the module's cache at this store's. Call with _lock held."""
+def _use(store, cache_dir=None):
+    """Point the module's cache at this store's. Call with _lock held.
+
+    The first time a store is seen its counts are read back from the file
+    the last process left in cache_dir, so a restart does not read every
+    shard of a finished sweep again."""
     global _cache
-    _cache = _caches.setdefault(str(store), _fresh_cache(str(store)))
+    key = str(store)
+    if key not in _caches:
+        _cache = _caches[key] = _fresh_cache(key)
+        if cache_dir:
+            name = hashlib.sha256(os.path.realpath(key).encode()).hexdigest()[:16] + ".npz"
+            _cache["disk"] = str(Path(cache_dir) / "sweep_counts" / name)
+            _load_disk()
+    _cache = _caches[key]
+
+
+# ---------------- the counts, kept across a restart ----------------
+#
+# _scan and _gate hold, per shard, its mtime and what was counted in it. In
+# memory only, that is seventeen thousand parquet reads per store after every
+# restart, spread over several requests. The same entries are written to one
+# file per store and read back on first use. A loaded entry is trusted exactly
+# as far as one in memory: _scan and _gate keep it only while the shard is
+# still there with the same mtime, and a changed count threshold drops them
+# all. The file holds numbers and names relative to the store, no pickle; one
+# that cannot be read, or is another store's or another layout's, is ignored.
+
+def _pack(arrs):
+    """One flat uint64 array and the offsets of each piece in it."""
+    import numpy as np
+    off = np.zeros(len(arrs) + 1, dtype=np.int64)
+    if arrs:
+        off[1:] = np.cumsum([len(a) for a in arrs])
+    flat = np.concatenate(arrs) if off[-1] else np.zeros(0, dtype=np.uint64)
+    return np.asarray(flat, dtype=np.uint64), off
+
+
+def _unpack(flat, off, n):
+    if len(off) != n + 1 or off[0] != 0 or off[-1] != len(flat) or (off[1:] < off[:-1]).any():
+        raise ValueError("offsets do not fit")
+    return [flat[off[i]:off[i + 1]] for i in range(n)]
+
+
+def _load_disk():
+    c = _cache
+    try:
+        import numpy as np
+        with np.load(c["disk"], allow_pickle=False) as z:
+            meta = json.loads(str(z["meta"][()]))
+            if meta.get("v") != DISK_V or meta.get("store") != c["root"]:
+                return
+            names, n_img = meta["files"], int(meta["n_img"])
+            mts, rows, boxes = z["f_mt"], z["f_rows"], z["f_boxes"]
+            if not (len(names) == len(mts) == len(rows) == len(boxes) == len(meta["regions"])
+                    == len(meta["drives"])) or not 0 <= n_img <= len(names):
+                return
+            ids = _unpack(z["ids"], z["ids_off"], n_img)
+            files = {}
+            for i, name in enumerate(names):
+                img = i < n_img
+                files[os.path.join(c["root"], name)] = (
+                    float(mts[i]), "img" if img else "det", ids[i] if img else None,
+                    int(rows[i]), int(boxes[i]), meta["regions"][i], meta["drives"][i])
+            gnames, gmt = meta["gate"], z["g_mt"]
+            if len(gnames) != len(gmt):
+                return
+            parts = [_unpack(z["g%d" % k], z["g%d_off" % k], len(gnames)) for k in (1, 2, 3, 4)]
+            gate = {os.path.join(c["root"], "gate", name): (float(gmt[i]),) + tuple(x[i] for x in parts)
+                    for i, name in enumerate(gnames)}
+            thr = meta.get("thr")
+            # the distinct counts of exactly these entries: _scan and _gate
+            # work them out again as soon as one entry differs
+            distinct = tuple(int(x) for x in meta["distinct"])
+            gate_distinct = tuple(int(x) for x in meta["gate_distinct"])
+            if len(distinct) != 2 or len(gate_distinct) != 4:
+                return
+    except Exception:  # noqa: BLE001 -- no file yet, or one cut short: count from the shards
+        return
+    c["files"], c["thr"], c["distinct"] = files, thr, distinct
+    c["gate_files"], c["gate_distinct"] = gate, gate_distinct
+    c["saved_at"] = time.time()
+
+
+def _save_disk(partial):
+    """Write the counts once the scan has caught up and something changed.
+    A disk that is full, or a cache folder that cannot be written, costs the
+    next restart its head start and nothing else."""
+    c = _cache
+    now = time.time()
+    if not c.get("disk") or not c.get("dirty") or partial or now - c["saved_at"] < SAVE_EVERY_S:
+        return
+    import numpy as np
+    root, files, gate = c["root"], c["files"], c.get("gate_files") or {}
+    order = ([p for p in files if files[p][1] == "img"] + [p for p in files if files[p][1] != "img"])
+    n_img = sum(1 for p in order if files[p][1] == "img")
+    gorder = sorted(gate)
+    meta = {"v": DISK_V, "store": root, "thr": c["thr"], "n_img": n_img,
+            "files": [os.path.relpath(p, root) for p in order],
+            "regions": [files[p][5] for p in order], "drives": [files[p][6] for p in order],
+            "gate": [os.path.basename(p) for p in gorder],
+            # no gate stage yet: no gate entries, and nothing distinct among none
+            "distinct": list(c["distinct"]),
+            "gate_distinct": list(c.get("gate_distinct") or (0, 0, 0, 0))}
+    out = {"meta": np.array(json.dumps(meta)),
+           "f_mt": np.array([files[p][0] for p in order], dtype=np.float64),
+           "f_rows": np.array([files[p][3] for p in order], dtype=np.int64),
+           "f_boxes": np.array([files[p][4] for p in order], dtype=np.int64),
+           "g_mt": np.array([gate[p][0] for p in gorder], dtype=np.float64)}
+    out["ids"], out["ids_off"] = _pack([files[p][2] for p in order[:n_img]])
+    for k in (1, 2, 3, 4):
+        out["g%d" % k], out["g%d_off" % k] = _pack([gate[p][k] for p in gorder])
+    tmp = "%s.%d.tmp" % (c["disk"], os.getpid())
+    c["saved_at"] = now            # a failed write is not tried again on every request
+    try:
+        os.makedirs(os.path.dirname(c["disk"]), mode=0o750, exist_ok=True)
+        with open(tmp, "wb") as fh:
+            np.savez(fh, **out)
+        os.replace(tmp, c["disk"])
+        c["dirty"] = False
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 _SCRIPTS = ("catsweep.py", "catsweep_trial.py")     # both end in catsweep.main(["run", ...])
@@ -239,6 +364,8 @@ def _scan(listing, thr):
         if p not in live:
             del files[p]
             changed = True
+    if changed:
+        _cache["dirty"] = True
     if changed or _cache["distinct"] is None:
         arrs = [x[2] for x in files.values() if x[1] == "img" and len(x[2])]
         hit_rows = sum(len(a) for a in arrs)
@@ -410,6 +537,8 @@ def _gate(store):
         if p not in live:
             del cache[p]
             changed = True
+    if changed:
+        _cache["dirty"] = True
     if changed or _cache.get("gate_distinct") is None:
         def uniq(k):
             arrs = [v[k] for v in cache.values() if len(v[k])]
@@ -493,7 +622,7 @@ def overview(cfg, key=None):
     row, rows = _pick(cfg, key)
     store = Path(row["dir"])
     with _lock:
-        _use(store)
+        _use(store, cfg.cache_dir)
         prov = _read_json(store / "catsweep.json")
         local = _read_json(store / "catsweep_local.json")
         plan, _ = _plan(store)
@@ -502,6 +631,7 @@ def overview(cfg, key=None):
         thr = float(det.get("count_conf") or 0.4727)
         counts = _scan(_list_shards(store), thr)
         gate = _gate(store)
+        _save_disk(counts["partial"])
     pids = row["pids"]
     state = _state(plan, status, fresh, pids, counts)
     running = state == "running"
@@ -557,7 +687,7 @@ def frame_path(cfg, store, cell, drive, image_id):
     worklist does not name the pair. For the modules that serve a store's
     frames; the path never leaves the server."""
     with _lock:
-        _use(store)
+        _use(store, cfg.cache_dir)
         _, roots = _plan(Path(store))
     root = _moved_root(cfg, cell, drive) or roots.get((cell, drive))
     if not root:
@@ -573,7 +703,7 @@ def recent(cfg, key=None, n=RECENT_N):
     row, _ = _pick(cfg, key)
     store = Path(row["dir"])
     with _lock:
-        _use(store)
+        _use(store, cfg.cache_dir)
         prov = _read_json(store / "catsweep.json") or {}
         thr = float(((prov.get("detector") or {}).get("count_conf")) or 0.4727)
         _, roots = _plan(store)

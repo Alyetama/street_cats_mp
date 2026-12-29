@@ -559,6 +559,15 @@ A second detector generation sweeps into a store of its own, `data/sweep_<name>/
 writing, and takes `?store=<name>` on the page and on both API routes; a name
 the server does not know falls back to that default.
 
+The counts come from reading every shard of a store once and remembering each
+by its modification time. They are also kept across a restart, one file per
+store under `sweep_counts/` in the asset cache, written once a scan has caught
+up (and at most every five minutes while a sweep is still writing). After a
+restart a finished store answers on the first request instead of over several
+polls. An entry is used only while its shard is still there, unchanged, and the
+count threshold is the same; deleting the folder costs one slow first load and
+nothing else.
+
 `/sweep`, `/api/sweep/overview`, `/api/sweep/recent` and `/api/sweep/crop` are
 staff-only, and the nav link appears only for staff. A new route needs a
 service restart to go live (see Deploying a change); the static files do not.

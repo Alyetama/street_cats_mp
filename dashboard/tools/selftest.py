@@ -162,6 +162,55 @@ def run(root=None, keep=False, bind_port=None):
            and _o["counts"]["rows_by_region"] == {"Europe": 3}, _o["counts"])
         ck("sweep: a 'running' status with no process for this store is a sweep that died",
            not _o["live"] and _o["state"] == "died" and "eta_s" not in _o["status"], _o["state"])
+        # The counts outlive the process: one file per store in the cache
+        # folder, read back by a process that has not seen the store. Clearing
+        # the module's caches is what a restart does to it.
+        _cf = sorted((Path(cfg.cache_dir) / "sweep_counts").glob("*.npz"))
+        ck("sweep: a caught-up scan leaves its counts in the cache folder", len(_cf) == 1, _cf)
+        if _cf:
+            _real_rt, _reads = _pq.read_table, []
+
+            def _counting_rt(path, *a, **k):
+                _reads.append(os.path.basename(str(path)))
+                return _real_rt(path, *a, **k)
+
+            def _restarted():
+                _swm._caches.clear()
+                del _reads[:]
+                return cl.get("/api/sweep/overview").get_json()["counts"]
+            _det = _pd / "s00000.p000000_000003.det.parquet"
+            _st0 = _det.stat()
+            _pq.read_table = _counting_rt
+            try:
+                _c3 = _restarted()
+                ck("sweep: after a restart the counts come from that file and no shard is read",
+                   _c3 == _o["counts"] and not _reads, (_reads, _c3))
+                os.utime(_det, ns=(_st0.st_atime_ns, _st0.st_mtime_ns + 5_000_000_000))
+                _c3 = _restarted()
+                ck("sweep: a shard that changed since is read again, and only that one",
+                   _c3 == _o["counts"] and _reads == [_det.name], _reads)
+                os.utime(_det, ns=(_st0.st_atime_ns, _st0.st_mtime_ns))
+                _cf[0].write_bytes(b"not a counts file")
+                _c3 = _restarted()
+                ck("sweep: a counts file that cannot be read is ignored, and the shards are counted",
+                   _c3 == _o["counts"] and len(_reads) == 2, _reads)
+                _c3 = _restarted()
+                ck("sweep: and it has been written again, whole",
+                   _c3 == _o["counts"] and not _reads, _reads)
+                _pj = json.loads((_sw / "catsweep.json").read_text())
+                _pj["detector"]["count_conf"] = 0.1
+                (_sw / "catsweep.json").write_text(json.dumps(_pj))
+                _c3 = _restarted()
+                ck("sweep: counts kept for another threshold are not used for this one",
+                   _c3["thr"] == 0.1 and _c3["frames_hit"] == 2 and _c3["boxes_hit"] == 3
+                   and len(_reads) == 2, (_c3, _reads))
+                _pj["detector"]["count_conf"] = 0.5
+                (_sw / "catsweep.json").write_text(json.dumps(_pj))
+                _c3 = _restarted()
+                ck("sweep: and the threshold put back counts as before",
+                   _c3 == _o["counts"], _c3)
+            finally:
+                _pq.read_table = _real_rt
         _real_pids = _swm._all_pids
         try:
             _swm._all_pids = lambda: {os.path.realpath(str(_sw)): [4242]}
