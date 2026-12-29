@@ -29,11 +29,21 @@ functions and must match (|dp| <= 2e-3, no flip at 0.5).
 
 A model directory holds config.json, trainable.pt, parity.json (written by
 tools/catgate/cv/dino_ft.py --save-model). Nothing here names a path.
+
+A frame is read from the path it was recorded under or, when the 2026 drive
+reorganisation moved its cell, from where it is now (frame_moves, the dog
+repo's table of moves). The bytes are the same file either way.
 """
 import hashlib
 import io
 import json
 import os
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import frame_moves  # noqa: E402
 
 os.environ.setdefault('HF_HUB_OFFLINE', '1')
 os.environ.setdefault('TRANSFORMERS_OFFLINE', '1')
@@ -73,8 +83,7 @@ def open_frame(path):
     """gate_store._cut's decode: the bytes, PIL, load, RGB; no EXIF
     transpose, no reduced decode."""
     from PIL import Image
-    with open(path, 'rb') as fh:
-        raw = fh.read()
+    raw = frame_moves.read_bytes(path)
     im = Image.open(io.BytesIO(raw))
     im.load()
     if im.mode != 'RGB':
@@ -366,7 +375,14 @@ def unreadable_parity_frames(model_dir):
     bad = {}
     for it in items:
         try:
-            with open(it['frame_path'], 'rb') as fh:
+            try:
+                fh = open(it['frame_path'], 'rb')
+            except FileNotFoundError:
+                alt = frame_moves.resolve(it['frame_path'])
+                if alt == it['frame_path']:
+                    raise
+                fh = open(alt, 'rb')
+            with fh:
                 fh.read(1)
         except OSError as e:
             bad.setdefault(os.path.dirname(it['frame_path']),
