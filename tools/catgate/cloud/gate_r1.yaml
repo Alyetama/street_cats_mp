@@ -1,0 +1,93 @@
+# Cat gate, rung 1: one change at a time against a baseline, four passes
+# each, every trial scored on the same working half of the frozen tests.
+#
+#   python search_gate.py gate_r1.yaml
+#
+# `set` holds train_gate.py recipe keys. `label` and `what` are what the
+# board shows. `seed_of` marks a repeat of another trial with a new seed: the
+# spread across the repeats is the noise a real difference has to beat.
+rung: r1
+label: Short trials
+what: Four passes each, one change at a time against the baseline.
+base:
+  set: {stop_at: 4}
+trials:
+  base:
+    label: Baseline
+    what: The first gate's recipe on the new training set.
+  seed1:
+    label: Baseline again (2)
+    what: Same settings, another random seed. Shows how much a number moves by chance.
+    seed_of: base
+    set: {seed: 1}
+  seed2:
+    label: Baseline again (3)
+    what: Same settings, a third random seed.
+    seed_of: base
+    set: {seed: 2}
+  # the data
+  old_data:
+    label: Old data only
+    what: Only the crops the first gate was trained on. Checks that this kit reproduces known numbers.
+    set: {parts: old}
+  no_cat_boxes:
+    label: No cat-detector boxes
+    what: The first gate's crops plus the other-animals labels, all on boxes of the dog detector. Shows what real cat-detector boxes buy.
+    set: {parts: "base,animals"}
+  no_dog_project:
+    label: Without the dog project's dogs
+    what: Leaves out the dogs the dog project labelled that a cat detector fired on.
+    set: {parts: "base,animals,v1_cats,v1_animals,v2_cats,v2_animals"}
+  no_new_detector:
+    label: Without the new detector's boxes
+    what: Only boxes of the cat detector in use, none of the new one.
+    set: {parts: "base,animals,v1"}
+  no_animals:
+    label: Without the other-animals labels
+    what: Leaves out the other-animals project.
+    set: {parts: "base,v1_cats,v1_dogs,v2_cats,v2_dogs"}
+  # small crops
+  size_match:
+    label: Small crops weigh more
+    what: Each crop weighs as much as its size is common in the store.
+    set: {size_match: 1.0}
+  shrink:
+    label: Large crops shown small
+    what: Three large crops in ten are shrunk to the size of a distant animal.
+    set: {shrink_p: 0.3}
+  # how much street the model sees round the box
+  pad050:
+    label: Wide crop
+    what: The box with half a box-length of street on every side, as the dog leash model sees it. The first gate's crop is tight.
+    set: {framing: pad050}
+  # speed against accuracy
+  res_336:
+    label: Smaller input
+    what: Crops shown at 336 px, not 448. A store pass would take a little over half the time.
+    set: {res: 336}
+  vitb16:
+    label: Smaller model
+    what: The base-size network. A store pass would take about a third of the time.
+    set: {model: vitb16}
+  vitb16_all:
+    label: Smaller model, fully trained
+    what: The base-size network with every layer trained, not only the last four.
+    set: {model: vitb16, unfreeze: 12}
+  # how much of the network learns
+  unfreeze_8:
+    label: Eight layers trained
+    what: The last eight layers learn, not the last four.
+    set: {unfreeze: 8}
+  unfreeze_all:
+    label: Every layer trained
+    what: The whole network learns.
+    set: {unfreeze: 24}
+  # wrong clicks, and length
+  smooth:
+    label: Softer labels
+    what: Every answer counts as 97.5% sure, so a wrong click pulls less.
+    set: {label_smooth: 0.05}
+  passes_8:
+    label: Eight passes
+    what: Twice as long.
+    set: {stop_at: 8}

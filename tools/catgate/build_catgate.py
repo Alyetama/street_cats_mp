@@ -188,9 +188,9 @@ def run_frame_decode(ids, frames_path, workers):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--replace", action="store_true",
-                    help="rebuild over an existing catbin_v1 / catbin_test_v1 (atomic swap)")
+                    help="rebuild over an existing catbin_vN / catbin_test_vN of this version (atomic swap)")
     ap.add_argument("--replace-test", action="store_true",
-                    help="allow rewriting data/gate/catbin_test_v1.json when the test set changed")
+                    help="allow rewriting data/gate/catbin_test_vN.json when the test set changed")
     ap.add_argument("--cut-workers", type=int, default=12)
     ap.add_argument("--decode-workers", type=int, default=8)
     a = ap.parse_args(argv)
@@ -888,7 +888,8 @@ def make_report(a, rows, mrows, drop, split, src_counts, raw_labels, labels_sha,
     va = [x for x in mrows if x["split"] == "val"]
     code = {p.name: C.sha256_file(p) for p in sorted(HERE.glob("*.py"))}
     report = {
-        "name": G.NAME, "test_name": G.TEST_NAME, "created_at": C.now_iso(),
+        "name": G.NAME, "test_name": G.TEST_NAME, "version": G.VERSION, "created_at": C.now_iso(),
+        "label_source": "human labels only (labels.sqlite label_source='human', crop_label)",
         "build_id": "%s_%s" % (G.NAME, man_sha[:12]), "manifest_sha256": man_sha,
         "labels_max_labeled_at": max((r["labeled_at"] or "") for r in rows),
         "test_manifest_sha256": None,

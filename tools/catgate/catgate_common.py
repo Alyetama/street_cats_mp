@@ -38,13 +38,19 @@ import catdet_common as C  # noqa: E402  (paths, dHash, twins, ga_meta)
 
 # ── where things are (all derived) ──────────────────────────────────────────
 GATE = C.DATA / "gate"
-NAME = "catbin_v1"
-TEST_NAME = "catbin_test_v1"
+# The version follows catdet's (CAT_DATASET_VERSION, catdet_common.VERSION):
+# catbin_vN is built on catdet_vN's manifest. Its test set is still the crops
+# of the frozen catdet_test_v1.json creators; the crop list itself is recorded
+# per version (catbin_test_vN.json, written once), because a later version
+# holds the reserved creators' newly labelled crops too.
+VERSION = C.VERSION
+NAME = "catbin_v%d" % VERSION
+TEST_NAME = "catbin_test_v%d" % VERSION
 DATASET_DIR = GATE / NAME                    # train/, val/ only (ultralytics cls root)
 TEST_DIR = GATE / TEST_NAME                  # cat/, not_cat/ -- never inside DATASET_DIR
-RESERVATION = GATE / "catbin_test_v1.json"   # written once
-CROP_CACHE = GATE / "catbin_crops_v1"        # every cut crop, <cand_id>.jpg + cut.jsonl
-FRAME_CACHE = GATE / "catbin_frames_v1"      # 1280 copies of frames catdet never decoded
+RESERVATION = GATE / ("catbin_test_v%d.json" % VERSION)   # written once per version
+CROP_CACHE = GATE / "catbin_crops_v1"        # every cut crop, <cand_id>.jpg + cut.jsonl (shared)
+FRAME_CACHE = GATE / "catbin_frames_v1"      # 1280 copies of frames catdet never decoded (shared)
 CATDET_MANIFEST = C.DATASET_DIR / "manifest.parquet"
 CATDET_REPORT = C.DATASET_DIR / "build_report.json"
 DEDUP_MAP = C.QUEUE_DIR / "dedup_map.parquet"

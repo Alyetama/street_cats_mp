@@ -1,0 +1,16 @@
+# Cat gate, rung 2: what to do with the flagged clicks. Needs
+# /workspace/gate/flags.json (flags_gate.py, after the fold rung).
+rung: r2
+label: Doubtful clicks
+what: The baseline again, with the flagged clicks dropped or counted for less.
+base:
+  set: {stop_at: 4, flags: /workspace/gate/flags.json}
+trials:
+  flag_drop:
+    label: Flagged clicks dropped
+    what: Crops a held-out model contradicts strongly are not trained on.
+    set: {flag_mode: drop}
+  flag_down:
+    label: Flagged clicks count a quarter
+    what: The same crops stay, at a quarter of the weight.
+    set: {flag_mode: down}

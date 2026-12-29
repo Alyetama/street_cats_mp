@@ -1,0 +1,15 @@
+# Cat gate, the fold rung: five short fits, each trained without one fifth
+# of the training crops and then asked about that fifth. A crop a model that
+# never saw it contradicts strongly is flagged (flags_gate.py); nothing is
+# relabelled. Two passes are enough for a held-out answer.
+rung: f
+label: Held-out fifths
+what: Five short fits that find clicks a model which never saw the crop contradicts.
+base:
+  set: {stop_at: 2}
+trials:
+  fold0: {label: Fifth 1, what: Trained without the first fifth, then asked about it., set: {fold: 0}}
+  fold1: {label: Fifth 2, what: The second fifth., set: {fold: 1}}
+  fold2: {label: Fifth 3, what: The third fifth., set: {fold: 2}}
+  fold3: {label: Fifth 4, what: The fourth fifth., set: {fold: 3}}
+  fold4: {label: Fifth 5, what: The fifth fifth., set: {fold: 4}}

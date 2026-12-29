@@ -401,6 +401,36 @@ printed. Classes: 0 = cat, 1 = not_cat.
 
 **Pre-registration amendment, 2026-11-19, before val or test was scored:** the catdet-matched subset uses catdet `last.pt` test predictions (`last_test.jsonl`), not `best.pt`: `last.pt` is catdet's pre-registered checkpoint (tools/catdet README). Nothing else changed.
 
+## Later versions and retraining the DINOv3 gate
+
+`catbin_vN` follows catdet's version (`CAT_DATASET_VERSION`, see the catdet README) and is
+built on `catdet_vN`'s manifest. `tools/catdet/build_version.py` builds and checks both.
+
+- **Test set.** It is still the crops of the frozen `catdet_test_v1.json` creators. The crop
+  list itself is per version: `catbin_test_vN.json`, written once, because a later version also
+  holds the reserved creators' newly labelled crops.
+- **Shared caches.** The crop cache `catbin_crops_v1` and the frame cache `catbin_frames_v1` are
+  used by every version.
+
+`train_catgate_dino.py` trains the production recipe on one version:
+
+```
+CAT_DATASET_VERSION=2 $mp14 tools/catgate/train_catgate_dino.py [--name catgate_v2_YYYYMMDD] [--dry-run]
+```
+
+- **Model work.** It runs `cv/dino_ft.py --save-model` under `dino_python`, with LD_LIBRARY_PATH
+  unset. The recipe is the CV's `dino_gate`: gate-framed crops from `catbin_crops_v1`, 12 epochs.
+- **Roles.** catbin_vN train is train, catbin_vN val is the inner val (it chooses the epoch and the
+  threshold), and catbin_test_vN is test.
+- **Before it runs.** It first runs `check_catgate.py --quick` and needs ~7.5 GB of free GPU memory.
+- **Outputs.** It writes `models/runs/<name>/{dino/,threshold.json,metrics.json}` and
+  `<name>.catbin_build_report.json`. `dino/` is the layout `catgate_vit.load` and
+  `predict_catgate_vit.py` read.
+- **Checked.** Replaying the production final fit's `oof.jsonl` through its post-processing
+  reproduces t = 0.538 and test BA 0.945.
+- **Caveat on v1 numbers.** For catbin_v1 the test set was already read during model selection,
+  so a v1 test number is secondary.
+
 ## Production model: DINOv3 (chosen by the CV, 2026-11-20)
 
 The creator-grouped CV (`tools/catgate/cv/`, pre-registered) replaced the YOLO gate. The
@@ -421,6 +451,10 @@ did not beat it (-0.009).
   - `predict_catgate_vit.py MODEL_DIR JOBS.json OUT.jsonl` scores detector boxes. It runs under
     `dino_python` with `LD_LIBRARY_PATH` unset. It refuses to run unless parity.json's 64 crops,
     re-cut from their frames, reproduce the fit-time p.
+  - `frame_moves.py` finds a frame the 2026 drive reorganisation moved. parity.json keeps the
+    paths its frames had at fit time, and 25 of the 64 are on a new drive now. `catgate_vit`
+    reads a frame from its recorded path and, when that is gone, from where the dog repo's table
+    of moves (`tools/photo_moves.py` there) says its cell went. With no table it changes nothing.
 - **Verified:**
   - parity: max |dp| 0;
   - all 1,886 catbin test crops re-cut from frames reproduce the fit's test p bit for bit;
